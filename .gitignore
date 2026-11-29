@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+/t2-if3070-[cr]-2026-2027.zip
+/data/klasifikasi/*
+!/data/klasifikasi/.gitkeep
+/data/regresi/*
+!/data/regresi/.gitkeep
+/output/demo/
+/output/kaggle/
