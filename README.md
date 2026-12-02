@@ -9,7 +9,7 @@ Tugas Besar II IF3070 Dasar Inteligensi Artifisial 2026/2027, Institut Teknologi
 
 **Status implementasi.** Pipeline preprocessing anti-*data leakage* (`src/preprocessing/`), eksplorasi data (EDA) klasifikasi & regresi, serta eksperimen Logistic Regression dan analisis *cost-sensitive* telah berjalan pada dataset kompetisi asli (`notebooks/01_klasifikasi.ipynb`) maupun mode demo sintetis. Kerangka lengkap beserta EDA & pipeline terstandarisasi untuk regresi telah tersedia pada `notebooks/02_regresi.ipynb`. Implementasi C4.5, Naive Bayes, evaluasi gabungan, dan Linear Regression *from scratch* masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
 
-## Menjalankan demo
+## Menjalankan proyek
 
 Gunakan Python 3.13. Dari direktori utama repositori, buat lingkungan virtual, instal dependensi, lalu buka JupyterLab.
 
@@ -32,6 +32,18 @@ python3.13 -m venv .venv
 1. Buka [notebook klasifikasi](notebooks/01_klasifikasi.ipynb) atau [notebook regresi](notebooks/02_regresi.ipynb). Pada notebook klasifikasi, `PAKAI_DATA_TIM` otomatis bernilai `True` apabila `data/klasifikasi/train.csv` tersedia, dan otomatis beralih ke mode demo sintetis bila dataset belum diunduh.
 2. Pilih **Kernel → Restart Kernel and Run All Cells**. Notebook menjalankan EDA, split terkunci (`SEED = 42`), pipeline preprocessing anti-*data leakage*, pelatihan model, tuning, validasi akhir, dan verifikasi `save`/`load`.
 3. Periksa `output/klasifikasi/eda/` dan `output/regresi/eda/` untuk grafik EDA. Untuk hasil Logistic Regression, periksa `output/klasifikasi/logistic/metrik.csv` (atau `output/demo/logistic/` pada mode demo), `roc_auc.png`, `cost_sensitive.csv`, dan `cost_sensitive.png`.
+
+### Menguji Logistic Regression
+
+Dari root proyek dengan lingkungan Python aktif, perintah berikut menjalankan eksperimen phishing pada CSV asli. Perintah ini juga menjalankan validasi silang lima fold dan membuat CSV siap unggah.
+
+```bash
+python -m src.logistic_experiment --audit --submission
+```
+
+Untuk evaluasi 60/20/20 saja, jalankan `python -m src.logistic_experiment`. Eksperimen membandingkan Logistic Regression L2 awal, L2 dengan fitur kuantil dan radial, serta scikit-learn pada fitur yang sama. Hasil tuning, ROC AUC, interval kepercayaan selisih skor, dan evaluasi biaya tersimpan di `output/klasifikasi/logistic_basis/`. Opsi `--audit` mengulang tuning di dalam tiap fold pada porsi 60% data latih.
+
+Pada **Settings** di notebook klasifikasi, `BUAT_SUBMISSION = True` dan `SUBMISSION_LOGISTIC = "fitur_nonlinear"` melatih ulang satu model scratch pada seluruh data latih dan menghasilkan `output/kaggle/submission_logistic_l2_basis.csv`. Probabilitas phishing mengikuti urutan ID pada `sample_submission.csv`. Pilihan `awal` mereproduksi pipeline sebelumnya di `output/kaggle/klasifikasi.csv`.
 
 ## Antarmuka Pipeline (`src/preprocessing/`)
 

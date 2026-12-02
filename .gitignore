@@ -10,3 +10,4 @@ __pycache__/
 !/data/regresi/.gitkeep
 /output/demo/
 /output/kaggle/
+/output/klasifikasi/logistic_basis/
