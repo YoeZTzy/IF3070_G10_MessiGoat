@@ -109,6 +109,7 @@ def main():
     y_tr = team_dtl["y_train"]
     y_tu = team_dtl["y_tune"]
     y_va = team_dtl["y_val"]
+    val_ids = np.asarray(team_dtl["val_ids"], dtype=str)
 
     X_tr_sk = team_dtl["X_train"].to_numpy(dtype=np.float64)
     X_tu_sk = team_dtl["X_tune"].to_numpy(dtype=np.float64)
@@ -116,12 +117,14 @@ def main():
 
     metric_rows = []
     cost_rows = []
+    pred_frames = []
     val_probas = {}
 
-    def record_model(impl, model_name, p_tu, p_va, n_nodes, n_leaves, depth, fit_s, pred_s):
+    def record_model(impl, varian, model_name, p_tu, p_va, n_nodes, n_leaves, depth, fit_s, pred_s):
         m = eval_predictions(y_tu, p_tu, y_va, p_va)
         metric_rows.append({
             "implementasi": impl,
+            "varian": varian,
             "model": model_name,
             **m,
             "n_nodes": int(n_nodes),
@@ -130,6 +133,15 @@ def main():
             "fit_time_s": float(fit_s),
             "predict_time_s": float(pred_s),
         })
+        pred_frames.append(
+            pd.DataFrame({
+                "id": val_ids,
+                "y_true": y_va.astype(int),
+                "p_phishing": np.asarray(p_va, dtype=np.float64),
+                "implementasi": impl,
+                "varian": varian,
+            })
+        )
         val_probas[model_name] = p_va
 
         t_opt = choose_cost_threshold(y_tu, p_tu)
@@ -148,6 +160,7 @@ def main():
     pred_s = time.perf_counter() - t1
     record_model(
         "scikit-learn",
+        "sklearn_default",
         "sklearn DT (entropy, default)",
         p_tu,
         p_va,
@@ -170,6 +183,7 @@ def main():
     pred_s = time.perf_counter() - t1
     record_model(
         "scikit-learn",
+        "sklearn_tuned",
         "sklearn DT (entropy, ccp_alpha=0.003)",
         p_tu,
         p_va,
@@ -200,6 +214,7 @@ def main():
     pred_s = time.perf_counter() - t1
     record_model(
         "scratch",
+        "scratch_pure_c45_hs",
         "DecisionTreeC45 (Pure C4.5 + HS)",
         p_tu,
         p_va,
@@ -235,6 +250,7 @@ def main():
     pred_s = time.perf_counter() - t1
     record_model(
         "scratch",
+        "scratch_lmt_nca_l1",
         "DecisionTreeC45 (Single-Tree LMT + NCA L1)",
         p_tu,
         p_va,
@@ -247,8 +263,10 @@ def main():
 
     metrik_df = pd.DataFrame(metric_rows)
     cost_df = pd.DataFrame(cost_rows)
+    pred_df = pd.concat(pred_frames, ignore_index=True)
     metrik_df.to_csv(OUT_DIR / "metrik.csv", index=False)
     cost_df.to_csv(OUT_DIR / "cost_sensitive.csv", index=False)
+    pred_df.to_csv(OUT_DIR / "prediksi_validasi.csv", index=False)
 
     print("[1] TABEL PERBANDINGAN METRIK PADA SPLIT RESMI TIM (60/20/20, seed=42)")
     disp_cols = [
@@ -326,7 +344,14 @@ def main():
         print(f"    {rule}")
 
     print("\n[4] VERIFIKASI ARTEFAK VISUALISASI & CSV")
-    all_outputs = [*tree_paths, roc_path, cm_path, OUT_DIR / "metrik.csv", OUT_DIR / "cost_sensitive.csv"]
+    all_outputs = [
+        *tree_paths,
+        roc_path,
+        cm_path,
+        OUT_DIR / "metrik.csv",
+        OUT_DIR / "cost_sensitive.csv",
+        OUT_DIR / "prediksi_validasi.csv",
+    ]
     for p in all_outputs:
         assert p.is_file() and p.stat().st_size > 0, f"File hilang atau kosong: {p}"
         print(f"  OK {str(p.relative_to(ROOT)):48s} | {p.stat().st_size:9,d} bytes")
