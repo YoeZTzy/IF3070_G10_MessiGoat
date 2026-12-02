@@ -42,34 +42,38 @@
     "cv_5fold": {
       "avg_leaves": 21.2,
       "avg_nodes": 41.4,
-      "avg_time": 14.102480299957097,
-      "mean_auc": 0.9887105704244117,
-      "n_features": 2109,
+      "avg_time": 134.3360722200945,
+      "mean_auc": 0.989648186048503,
+      "n_features": 3640,
       "n_split_features": 113,
-      "oof_auc": 0.9886970386048405,
-      "std_auc": 0.0014017995185697672
+      "oof_auc": 0.9896575680506109,
+      "std_auc": 0.0009393297239374656
     },
     "fe_kwargs": {
       "add_domain_features": true,
       "add_interactions": true,
       "add_log_transforms": true,
       "add_missing_flags": true,
-      "add_pairwise_top_k": 18,
+      "add_pairwise_top_k": 0,
       "add_rank_features": true,
       "add_spline_basis": true,
       "convert_sentinels": true,
       "n_knots": 6,
       "n_pca_components": 0,
-      "n_rbf_landmarks": 500,
+      "n_rbf_landmarks": 800,
       "random_state": 42,
       "rbf_gammas": [
-        0.3,
-        1.0,
-        3.0
+        0.2,
+        0.7,
+        2.0,
+        5.0
       ],
+      "rbf_metric": "l1",
       "rbf_weight_mode": "logistic",
       "rbf_weight_power": 2.0,
-      "spline_top_k": 35
+      "rbf_weight_reg": 5.0,
+      "spline_top_k": 35,
+      "use_rank_gauss": true
     },
     "model_kwargs": {
       "ccp_alpha": 0.0,
@@ -80,18 +84,18 @@
       "leaf_use_dual": true,
       "max_depth": 6,
       "min_samples_leaf": 120,
-      "root_reg": 40.0
+      "root_reg": 80.0
     },
     "team_split": {
       "depth": 6,
-      "f1": 0.9479553903345725,
+      "f1": 0.9530284301606922,
       "leaves": 15,
       "nodes": 29,
-      "precision": 0.9467821782178217,
-      "recall": 0.9491315136476427,
-      "time_s": 13.980622099945322,
-      "tune_auc": 0.9881684403641198,
-      "val_auc": 0.9862731640356898
+      "precision": 0.9495073891625616,
+      "recall": 0.956575682382134,
+      "time_s": 24.29474709997885,
+      "tune_auc": 0.9897542735873258,
+      "val_auc": 0.9880045466262108
     },
     "use_base_splits": true
   }

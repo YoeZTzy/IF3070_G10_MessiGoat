@@ -73,6 +73,76 @@ def _safe_binary_flag(series, cond):
     return out
 
 
+def _norm_ppf(p):
+    # Ref: Acklam (2003), Inverse Normal CDF Approximation
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614716e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+
+    arr = np.asarray(p, dtype=np.float64)
+    out = np.full(arr.shape, np.nan, dtype=np.float64)
+    valid = ~np.isnan(arr)
+    if not np.any(valid):
+        return out
+
+    pv = np.clip(arr[valid], 1e-4, 1.0 - 1e-4)
+    res = np.empty(pv.shape, dtype=np.float64)
+
+    p_low = 0.02425
+    p_high = 1.0 - p_low
+    low_m = pv < p_low
+    high_m = pv > p_high
+    mid_m = (~low_m) & (~high_m)
+
+    if np.any(low_m):
+        q = np.sqrt(-2.0 * np.log(pv[low_m]))
+        num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+        den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        res[low_m] = num / den
+
+    if np.any(mid_m):
+        q = pv[mid_m] - 0.5
+        r = q * q
+        num = (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q
+        den = ((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0
+        res[mid_m] = num / den
+
+    if np.any(high_m):
+        q = np.sqrt(-2.0 * np.log(1.0 - pv[high_m]))
+        num = ((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]
+        den = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
+        res[high_m] = -(num / den)
+
+    out[valid] = res
+    return out
+
+
 def _abs_corr_with_y(mat, y_arr):
     yc = y_arr - float(np.mean(y_arr))
     ynorm = float(np.linalg.norm(yc))
@@ -112,7 +182,7 @@ def _univariate_auc_numpy(x, y_arr):
     return (sum_r1 - n1 * (n1 + 1.0) * 0.5) / (n1 * n0)
 
 
-def _quick_l2_logistic_weights(Z, y_arr, reg=10.0, n_iter=10):
+def _quick_l2_logistic_weights(Z, y_arr, reg=5.0, n_iter=15):
     n, d = Z.shape
     Z_aug = np.hstack((Z, np.ones((n, 1), dtype=np.float64)))
     theta = np.zeros(d + 1, dtype=np.float64)
@@ -131,10 +201,12 @@ def _quick_l2_logistic_weights(Z, y_arr, reg=10.0, n_iter=10):
             delta = np.linalg.solve(hess, grad)
         except np.linalg.LinAlgError:
             delta, _, _, _ = np.linalg.lstsq(hess, grad, rcond=None)
+        if not np.isfinite(delta).all():
+            break
         theta -= delta
         if float(np.max(np.abs(delta))) < 1e-4:
             break
-    return np.abs(theta[:-1])
+    return np.nan_to_num(np.abs(theta[:-1]), nan=0.0, posinf=1.0, neginf=0.0)
 
 
 def _select_kmeanspp_landmarks(Z_w, m, rng):
@@ -170,8 +242,21 @@ def _select_kmeanspp_landmarks(Z_w, m, rng):
     return Z_w[np.array(chosen, dtype=np.int64)].copy()
 
 
+def _pairwise_l1_chunked(A, B, chunk_size=32):
+    # Ref: Rahimi & Recht / Laplacian Kernel for Tabular Data
+    n = A.shape[0]
+    m = B.shape[0]
+    out = np.empty((n, m), dtype=np.float64)
+    for start in range(0, n, chunk_size):
+        end = min(start + chunk_size, n)
+        out[start:end] = np.abs(A[start:end, None, :] - B[None, :, :]).sum(axis=2)
+    return out
+
+
 # Ref: Williams & Seeger (2001), Nystrom Method for Kernel Approximation
 # Ref: Arthur & Vassilvitskii (2007), k-means++
+# Ref: Rahimi & Recht / Laplacian Kernel for Tabular Data
+# Ref: Acklam (2003), Inverse Normal CDF Approximation
 class DTLFeatureEngineer:
     def __init__(
         self,
@@ -181,33 +266,41 @@ class DTLFeatureEngineer:
         add_log_transforms=True,
         add_interactions=True,
         add_rank_features=False,
+        use_rank_gauss=False,
         add_spline_basis=False,
         spline_top_k=25,
         n_knots=4,
         add_pairwise_top_k=0,
         n_rbf_landmarks=0,
         rbf_gammas=(0.5, 1.5),
+        rbf_metric="l2",
         rbf_use_feature_weights=False,
         rbf_weight_mode=None,
         rbf_weight_power=2.0,
+        rbf_weight_reg=5.0,
         n_pca_components=0,
         random_state=42,
     ):
+        if rbf_metric not in {"l2", "l1", "both"}:
+            raise ValueError("Pilih rbf_metric: 'l2', 'l1', atau 'both'.")
         self.add_missing_flags = bool(add_missing_flags)
         self.convert_sentinels = bool(convert_sentinels)
         self.add_domain_features = bool(add_domain_features)
         self.add_log_transforms = bool(add_log_transforms)
         self.add_interactions = bool(add_interactions)
         self.add_rank_features = bool(add_rank_features)
+        self.use_rank_gauss = bool(use_rank_gauss)
         self.add_spline_basis = bool(add_spline_basis)
         self.spline_top_k = int(spline_top_k)
         self.n_knots = int(n_knots)
         self.add_pairwise_top_k = int(add_pairwise_top_k)
         self.n_rbf_landmarks = int(n_rbf_landmarks)
         self.rbf_gammas = tuple(float(g) for g in rbf_gammas)
+        self.rbf_metric = str(rbf_metric)
         self.rbf_use_feature_weights = bool(rbf_use_feature_weights)
         self.rbf_weight_mode = rbf_weight_mode
         self.rbf_weight_power = float(rbf_weight_power)
+        self.rbf_weight_reg = float(rbf_weight_reg)
         self.n_pca_components = int(n_pca_components)
         self.random_state = int(random_state)
 
@@ -230,6 +323,7 @@ class DTLFeatureEngineer:
         self.rbf_col_weights_ = None
         self.rbf_landmarks_ = None
         self.rbf_d_med_ = 1.0
+        self.rbf_d_med_l1_ = 1.0
         self.pca_cols_ = []
         self.pca_medians_ = None
         self.pca_means_ = None
@@ -288,7 +382,7 @@ class DTLFeatureEngineer:
             return str(self.rbf_weight_mode)
         return "corr" if self.rbf_use_feature_weights else "none"
 
-    def _build_rbf_features(self, df, rank_map, y_arr, fitting):
+    def _build_rbf_features(self, df, rank_for_base, y_arr, fitting):
         n_rows = len(df)
         if fitting:
             self.rbf_rank_cols_ = list(self.rank_grids_.keys())
@@ -314,10 +408,10 @@ class DTLFeatureEngineer:
             blocks.append(bin_mat)
 
         if self.rbf_rank_cols_:
-            rank_mat = np.column_stack([rank_map[c] for c in self.rbf_rank_cols_]).astype(np.float64)
+            rank_mat = np.column_stack([rank_for_base[c] for c in self.rbf_rank_cols_]).astype(np.float64)
             nan_pos = np.isnan(rank_mat)
             if np.any(nan_pos):
-                rank_mat[nan_pos] = 0.5
+                rank_mat[nan_pos] = 0.0 if self.use_rank_gauss else 0.5
             blocks.append(rank_mat)
 
         if not blocks:
@@ -347,7 +441,9 @@ class DTLFeatureEngineer:
                 w = w / max(float(np.mean(w)), 1e-12)
                 self.rbf_col_weights_ = w
             elif y_arr is not None and mode == "logistic":
-                w_lr = _quick_l2_logistic_weights(Z_base, y_arr, reg=10.0, n_iter=10)
+                w_lr = _quick_l2_logistic_weights(
+                    Z_base, y_arr, reg=self.rbf_weight_reg, n_iter=15
+                )
                 w = np.maximum(w_lr, 0.02)
                 w = w / max(float(np.mean(w)), 1e-12)
                 self.rbf_col_weights_ = w
@@ -365,29 +461,48 @@ class DTLFeatureEngineer:
             rng = np.random.default_rng(self.random_state)
             self.rbf_landmarks_ = _select_kmeanspp_landmarks(Z_w, self.n_rbf_landmarks, rng)
 
-            s_n = min(800, n_rows)
+            s_n = min(600, n_rows)
             s_idx = rng.choice(n_rows, size=s_n, replace=False)
             S = Z_w[s_idx]
-            sn2 = np.sum(S * S, axis=1, keepdims=True)
-            pair_d = np.maximum(sn2 + sn2.T - 2.0 * (S @ S.T), 0.0)
             iu, ju = np.triu_indices(s_n, k=1)
-            pos_d = pair_d[iu, ju]
-            pos_d = pos_d[pos_d > 0.0]
-            self.rbf_d_med_ = float(np.median(pos_d)) if pos_d.size > 0 else 1.0
+
+            if self.rbf_metric in ("l2", "both"):
+                sn2 = np.sum(S * S, axis=1, keepdims=True)
+                pair_d2 = np.maximum(sn2 + sn2.T - 2.0 * (S @ S.T), 0.0)
+                pos_d2 = pair_d2[iu, ju]
+                pos_d2 = pos_d2[pos_d2 > 0.0]
+                self.rbf_d_med_ = float(np.median(pos_d2)) if pos_d2.size > 0 else 1.0
+
+            if self.rbf_metric in ("l1", "both"):
+                pair_l1 = _pairwise_l1_chunked(S, S, chunk_size=32)
+                pos_l1 = pair_l1[iu, ju]
+                pos_l1 = pos_l1[pos_l1 > 0.0]
+                self.rbf_d_med_l1_ = float(np.median(pos_l1)) if pos_l1.size > 0 else 1.0
 
         L = self.rbf_landmarks_
-        z_norm = np.sum(Z_w * Z_w, axis=1, keepdims=True)
-        l_norm = np.sum(L * L, axis=1)
-        dist_sq = np.maximum(z_norm + l_norm - 2.0 * (Z_w @ L.T), 0.0)
-        denom = self.rbf_d_med_ + 1e-8
+        kernel_cols = {}
 
-        rbf_cols = {}
-        for ig, gamma in enumerate(self.rbf_gammas):
-            K = np.exp(-gamma * dist_sq / denom)
-            K = np.clip(np.nan_to_num(K, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
-            for il in range(K.shape[1]):
-                rbf_cols[f"rbf_g{ig}_l{il}"] = K[:, il]
-        return rbf_cols
+        if self.rbf_metric in ("l2", "both"):
+            z_norm = np.sum(Z_w * Z_w, axis=1, keepdims=True)
+            l_norm = np.sum(L * L, axis=1)
+            dist_sq = np.maximum(z_norm + l_norm - 2.0 * (Z_w @ L.T), 0.0)
+            denom = self.rbf_d_med_ + 1e-8
+            for ig, gamma in enumerate(self.rbf_gammas):
+                K = np.exp(-gamma * dist_sq / denom)
+                K = np.clip(np.nan_to_num(K, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+                for il in range(K.shape[1]):
+                    kernel_cols[f"rbf_g{ig}_l{il}"] = K[:, il]
+
+        if self.rbf_metric in ("l1", "both"):
+            dist_l1 = _pairwise_l1_chunked(Z_w, L, chunk_size=32)
+            denom_l1 = self.rbf_d_med_l1_ + 1e-8
+            for ig, gamma in enumerate(self.rbf_gammas):
+                K = np.exp(-gamma * dist_l1 / denom_l1)
+                K = np.clip(np.nan_to_num(K, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+                for il in range(K.shape[1]):
+                    kernel_cols[f"lap_g{ig}_l{il}"] = K[:, il]
+
+        return kernel_cols
 
     def _build_base_features(self, raw_df, y_arr, fitting):
         df = raw_df.copy()
@@ -582,10 +697,15 @@ class DTLFeatureEngineer:
             or self.n_rbf_landmarks > 0
         )
         rank_map = self._compute_rank_map(df, fitting=fitting) if need_ranks else {}
+        rank_gauss_map = (
+            {col: _norm_ppf(arr) for col, arr in rank_map.items()}
+            if (need_ranks and self.use_rank_gauss)
+            else rank_map
+        )
 
         nonlin_extra = {}
         if self.add_rank_features:
-            for col, arr in rank_map.items():
+            for col, arr in rank_gauss_map.items():
                 nonlin_extra[f"rank_{col}"] = arr
 
         if self.add_spline_basis and rank_map:
@@ -634,8 +754,10 @@ class DTLFeatureEngineer:
 
             centered = []
             for c in self.pairwise_cols_:
-                arr = rank_map[c] if c in rank_map else df[c].to_numpy(dtype=np.float64)
-                centered.append(arr - 0.5)
+                if c in rank_gauss_map:
+                    centered.append(rank_gauss_map[c] if self.use_rank_gauss else rank_map[c] - 0.5)
+                else:
+                    centered.append(df[c].to_numpy(dtype=np.float64) - 0.5)
 
             k_pw = len(self.pairwise_cols_)
             for i in range(k_pw):
@@ -645,8 +767,8 @@ class DTLFeatureEngineer:
                     nonlin_extra[f"pair_{i}_{j}"] = centered[i] * centered[j]
 
         if self.n_rbf_landmarks > 0:
-            rbf_cols = self._build_rbf_features(df, rank_map, y_arr, fitting=fitting)
-            nonlin_extra.update(rbf_cols)
+            kernel_cols = self._build_rbf_features(df, rank_gauss_map, y_arr, fitting=fitting)
+            nonlin_extra.update(kernel_cols)
 
         if nonlin_extra:
             df = pd.concat([df, pd.DataFrame(nonlin_extra, index=df.index)], axis=1)
