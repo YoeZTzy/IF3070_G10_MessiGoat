@@ -7,7 +7,7 @@ Tugas Besar II IF3070 Dasar Inteligensi Artifisial 2026/2027, Institut Teknologi
 | Klasifikasi situs phishing | Probabilitas sebuah situs merupakan phishing berdasarkan karakteristik URL dan halaman | Decision Tree C4.5, Logistic Regression, Naive Bayes | ROC AUC |
 | Regresi rating pemain sepak bola | Rating keseluruhan pemain berdasarkan profil serta atribut teknis, fisik, dan kiper | Linear Regression, termasuk regularisasi L1 dan L2 | RMSE |
 
-**Status implementasi.** Pipeline preprocessing anti-*data leakage* (`src/preprocessing.py`), eksplorasi data (EDA) klasifikasi & regresi, serta eksperimen Logistic Regression dan analisis *cost-sensitive* telah berjalan pada dataset kompetisi asli (`notebooks/01_klasifikasi.ipynb`) maupun mode demo sintetis. Kerangka lengkap beserta EDA & pipeline terstandarisasi untuk regresi telah tersedia pada `notebooks/02_regresi.ipynb`. Implementasi C4.5, Naive Bayes, evaluasi gabungan, dan Linear Regression *from scratch* masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
+**Status implementasi.** Pipeline preprocessing anti-*data leakage* (`src/preprocessing/`), eksplorasi data (EDA) klasifikasi & regresi, serta eksperimen Logistic Regression dan analisis *cost-sensitive* telah berjalan pada dataset kompetisi asli (`notebooks/01_klasifikasi.ipynb`) maupun mode demo sintetis. Kerangka lengkap beserta EDA & pipeline terstandarisasi untuk regresi telah tersedia pada `notebooks/02_regresi.ipynb`. Implementasi C4.5, Naive Bayes, evaluasi gabungan, dan Linear Regression *from scratch* masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
 
 ## Menjalankan demo
 
@@ -33,7 +33,7 @@ python3.13 -m venv .venv
 2. Pilih **Kernel → Restart Kernel and Run All Cells**. Notebook menjalankan EDA, split terkunci (`SEED = 42`), pipeline preprocessing anti-*data leakage*, pelatihan model, tuning, validasi akhir, dan verifikasi `save`/`load`.
 3. Periksa `output/klasifikasi/eda/` dan `output/regresi/eda/` untuk grafik EDA. Untuk hasil Logistic Regression, periksa `output/klasifikasi/logistic/metrik.csv` (atau `output/demo/logistic/` pada mode demo), `roc_auc.png`, `cost_sensitive.csv`, dan `cost_sensitive.png`.
 
-## Antarmuka Pipeline (`src/preprocessing.py`)
+## Antarmuka Pipeline (`src/preprocessing/`)
 
 Seluruh algoritma memakai fungsi yang sama agar split dan urutan `val_ids` identik:
 
@@ -66,10 +66,9 @@ Di setiap folder, `train.csv` berisi fitur dan target untuk pelatihan serta vali
 | Lokasi | Isi |
 | --- | --- |
 | [notebooks/](notebooks/) | [Eksperimen klasifikasi](notebooks/01_klasifikasi.ipynb) dan [kerangka eksperimen regresi](notebooks/02_regresi.ipynb) |
-| [src/](src/) | Kode algoritma, perhitungan biaya klasifikasi, dan [antarmuka preprocessing](src/preprocessing.py) |
+| [src/](src/) | Kode algoritma, perhitungan biaya klasifikasi, dan [paket preprocessing](src/preprocessing/) (`common.py`, `classification.py`, `regression.py`) |
 | [data/](data/) | Lokasi dataset Kaggle setelah diekstrak |
 | [output/](output/) | Metrik, grafik EDA & evaluasi, serta model/preprocessor tersimpan dari eksperimen |
-| [artefacts/](artefacts/) | *Screenshot* metrik beban komputasi (waktu & memori) untuk tiap algoritma |
 | [docs/](docs/) | Lokasi laporan akhir dalam format PDF |
 
 ## Pembagian tugas
