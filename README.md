@@ -4,7 +4,7 @@ Tugas Besar II IF3070 Dasar Inteligensi Artifisial 2026/2027, Institut Teknologi
 
 | Persoalan | Prediksi | Algoritma yang dikaji | Metrik Kaggle |
 | --- | --- | --- | --- |
-| Klasifikasi situs phishing | Probabilitas sebuah situs merupakan phishing berdasarkan karakteristik URL dan halaman | Decision Tree C4.5, Logistic Regression, Naive Bayes | ROC AUC |
+| Klasifikasi situs phishing | Probabilitas sebuah situs merupakan phishing berdasarkan karakteristik URL dan halaman | Decision Tree C4.5, Logistic Regression, KNN, Naive Bayes | ROC AUC |
 | Regresi rating pemain sepak bola | Rating keseluruhan pemain berdasarkan profil serta atribut teknis, fisik, dan kiper | Linear Regression, termasuk regularisasi L1 dan L2 | RMSE |
 
 **Status implementasi.** Pipeline preprocessing anti-*data leakage* (`src/preprocessing/`), eksplorasi data (EDA) klasifikasi & regresi, serta eksperimen Logistic Regression dan analisis *cost-sensitive* telah berjalan pada dataset kompetisi asli (`notebooks/01_klasifikasi.ipynb`) maupun mode demo sintetis. Kerangka lengkap beserta EDA & pipeline terstandarisasi untuk regresi telah tersedia pada `notebooks/02_regresi.ipynb`. Implementasi C4.5, Naive Bayes, evaluasi gabungan, dan Linear Regression *from scratch* masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
@@ -32,6 +32,20 @@ python3.13 -m venv .venv
 1. Buka [notebook klasifikasi](notebooks/01_klasifikasi.ipynb) atau [notebook regresi](notebooks/02_regresi.ipynb). Pada notebook klasifikasi, `PAKAI_DATA_TIM` otomatis bernilai `True` apabila `data/klasifikasi/train.csv` tersedia, dan otomatis beralih ke mode demo sintetis bila dataset belum diunduh.
 2. Pilih **Kernel → Restart Kernel and Run All Cells**. Notebook menjalankan EDA, split terkunci (`SEED = 42`), pipeline preprocessing anti-*data leakage*, pelatihan model, tuning, validasi akhir, dan verifikasi `save`/`load`.
 3. Periksa `output/klasifikasi/eda/` dan `output/regresi/eda/` untuk grafik EDA. Untuk hasil Logistic Regression, periksa `output/klasifikasi/logistic/metrik.csv` (atau `output/demo/logistic/` pada mode demo), `roc_auc.png`, `cost_sensitive.csv`, dan `cost_sensitive.png`.
+
+### Menguji KNN klasifikasi
+
+Dari lingkungan virtual aktif, jalankan eksperimen pada dataset kompetisi.
+
+```bash
+python -m src.knn_experiment --audit --submission
+```
+
+Opsi `--audit` menguji konfigurasi terpilih di lima fold dalam porsi latih. Opsi `--submission` melatih ulang model pada seluruh `train.csv`, menyimpan model bersama preprocessing, dan membuat `output/kaggle/knn/submission_knn.csv`. Tanpa opsi, perintah hanya menjalankan tuning dan evaluasi lokal.
+
+KNN memakai pipeline klasifikasi tim dan split stratifikasi 60/20/20 dengan seed 42. Kandidat mencakup jarak Euclidean, Manhattan, dan Manhattan dengan bobot per fitur yang dipelajari menggunakan label latih. Pemilihan skala, jumlah tetangga, dan voting menggunakan ROC AUC tuning. Metrik holdout, probabilitas per ID, bobot fitur, serta biaya `2 × FN + FP` tersimpan di `output/klasifikasi/knn/`.
+
+Di notebook klasifikasi, bagian **K-Nearest Neighbors** menjalankan evaluasi yang sama. Untuk menghasilkan CSV melalui **Run All**, atur `BUAT_SUBMISSION = True` dan `MODEL_SUBMISSION = "knn"` di **Settings**.
 
 ## Antarmuka Pipeline (`src/preprocessing/`)
 
