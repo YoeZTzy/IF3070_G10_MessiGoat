@@ -1,0 +1,82 @@
+{
+  "pure_c45": {
+    "cv_5fold": {
+      "avg_leaves": 161.2,
+      "avg_nodes": 321.4,
+      "avg_time": 1.1517463999800384,
+      "mean_auc": 0.9751014431020266,
+      "n_features": 92,
+      "oof_auc": 0.9749465892407023,
+      "std_auc": 0.002460448072505965
+    },
+    "fe_kwargs": {
+      "add_domain_features": false,
+      "add_interactions": false,
+      "add_log_transforms": false,
+      "add_missing_flags": true,
+      "add_rank_features": false,
+      "convert_sentinels": true,
+      "n_pca_components": 0
+    },
+    "model_kwargs": {
+      "ccp_alpha": 0.0,
+      "criterion": "entropy",
+      "laplace_m": 0.0,
+      "max_depth": null,
+      "min_samples_leaf": 10,
+      "shrinkage_lambda": 40.0
+    },
+    "team_split": {
+      "depth": 15,
+      "f1": 0.9239332096474954,
+      "leaves": 131,
+      "nodes": 261,
+      "precision": 0.9210850801479655,
+      "recall": 0.9267990074441688,
+      "time_s": 1.2664363000076264,
+      "tune_auc": 0.975022349365278,
+      "val_auc": 0.9706557825072906
+    }
+  },
+  "single_tree_lmt": {
+    "cv_5fold": {
+      "avg_leaves": 7.0,
+      "avg_nodes": 13.0,
+      "avg_time": 0.8327239598613232,
+      "mean_auc": 0.9853071357169434,
+      "n_features": 104,
+      "oof_auc": 0.985293684256208,
+      "std_auc": 0.0020491676075453263
+    },
+    "fe_kwargs": {
+      "add_domain_features": false,
+      "add_interactions": false,
+      "add_log_transforms": false,
+      "add_missing_flags": true,
+      "add_rank_features": true,
+      "convert_sentinels": true,
+      "n_pca_components": 0
+    },
+    "model_kwargs": {
+      "ccp_alpha": 0.0,
+      "criterion": "gain_ratio",
+      "leaf_max_iter": 20,
+      "leaf_model": "logistic",
+      "leaf_reg": 100.0,
+      "max_depth": 3,
+      "min_samples_leaf": 250,
+      "root_reg": 1.0
+    },
+    "team_split": {
+      "depth": 3,
+      "f1": 0.9409571162212554,
+      "leaves": 7,
+      "nodes": 13,
+      "precision": 0.9427148194271482,
+      "recall": 0.9392059553349876,
+      "time_s": 0.6819792999885976,
+      "tune_auc": 0.986081981358686,
+      "val_auc": 0.9833072978940799
+    }
+  }
+}
