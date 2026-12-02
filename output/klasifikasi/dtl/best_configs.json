@@ -40,52 +40,59 @@
   },
   "single_tree_lmt": {
     "cv_5fold": {
-      "avg_leaves": 10.6,
-      "avg_nodes": 20.2,
-      "avg_time": 1.7088364199735224,
-      "mean_auc": 0.9872750805180118,
-      "n_features": 331,
-      "oof_auc": 0.9873469877028106,
-      "std_auc": 0.0015992223472363356
+      "avg_leaves": 21.2,
+      "avg_nodes": 41.4,
+      "avg_time": 14.102480299957097,
+      "mean_auc": 0.9887105704244117,
+      "n_features": 2109,
+      "n_split_features": 113,
+      "oof_auc": 0.9886970386048405,
+      "std_auc": 0.0014017995185697672
     },
     "fe_kwargs": {
       "add_domain_features": true,
       "add_interactions": true,
       "add_log_transforms": true,
       "add_missing_flags": true,
+      "add_pairwise_top_k": 18,
       "add_rank_features": true,
       "add_spline_basis": true,
       "convert_sentinels": true,
-      "n_knots": 4,
+      "n_knots": 6,
       "n_pca_components": 0,
-      "n_rbf_landmarks": 0,
+      "n_rbf_landmarks": 500,
       "random_state": 42,
       "rbf_gammas": [
-        0.5,
-        1.5
+        0.3,
+        1.0,
+        3.0
       ],
-      "rbf_use_feature_weights": false
+      "rbf_weight_mode": "logistic",
+      "rbf_weight_power": 2.0,
+      "spline_top_k": 35
     },
     "model_kwargs": {
       "ccp_alpha": 0.0,
       "criterion": "gain_ratio",
       "leaf_max_iter": 15,
       "leaf_model": "logistic",
-      "leaf_reg": 600.0,
-      "max_depth": 4,
-      "min_samples_leaf": 150,
-      "root_reg": 10.0
+      "leaf_reg": 2000.0,
+      "leaf_use_dual": true,
+      "max_depth": 6,
+      "min_samples_leaf": 120,
+      "root_reg": 40.0
     },
     "team_split": {
-      "depth": 4,
-      "f1": 0.9437924644842496,
-      "leaves": 9,
-      "nodes": 17,
-      "precision": 0.939729397293973,
-      "recall": 0.9478908188585607,
-      "time_s": 1.6423086000140756,
-      "tune_auc": 0.9882617246713672,
-      "val_auc": 0.985453280620627
-    }
+      "depth": 6,
+      "f1": 0.9479553903345725,
+      "leaves": 15,
+      "nodes": 29,
+      "precision": 0.9467821782178217,
+      "recall": 0.9491315136476427,
+      "time_s": 13.980622099945322,
+      "tune_auc": 0.9881684403641198,
+      "val_auc": 0.9862731640356898
+    },
+    "use_base_splits": true
   }
 }

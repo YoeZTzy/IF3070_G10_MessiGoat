@@ -62,11 +62,48 @@ def _logistic_objective(Z_aug, y, weights, theta, theta_prior, reg_diag):
     return nll + pen
 
 
-def _fit_logistic_irls(Z_aug, y, weights, theta_prior, reg_diag, max_iter):
+def _solve_newton_step(Z_aug, s, grad, reg_diag, use_dual):
+    n_samples, d = Z_aug.shape
+    r = reg_diag + 1e-5
+
+    if use_dual and n_samples < d:
+        # Identitas Woodbury agar ukuran sistem n x n saat fitur > sampel
+        inv_r = 1.0 / r
+        ag = inv_r * grad
+        sqrt_s = np.sqrt(np.maximum(s, 0.0))
+        Z_s = Z_aug * sqrt_s[:, None]
+        Z_sr = Z_s * inv_r[None, :]
+        M = Z_sr @ Z_s.T
+        M[np.arange(n_samples), np.arange(n_samples)] += 1.0
+        rhs = Z_s @ ag
+        try:
+            u = np.linalg.solve(M, rhs)
+        except np.linalg.LinAlgError:
+            M[np.arange(n_samples), np.arange(n_samples)] += 1e-4
+            try:
+                u = np.linalg.solve(M, rhs)
+            except np.linalg.LinAlgError:
+                u, _, _, _ = np.linalg.lstsq(M, rhs, rcond=None)
+        return ag - Z_sr.T @ u
+
+    z_weighted = Z_aug * np.sqrt(np.maximum(s, 0.0))[:, None]
+    hess = z_weighted.T @ z_weighted
+    diag_idx = np.arange(d)
+    hess[diag_idx, diag_idx] += r
+    try:
+        return np.linalg.solve(hess, grad)
+    except np.linalg.LinAlgError:
+        hess[diag_idx, diag_idx] += 1e-3
+        try:
+            return np.linalg.solve(hess, grad)
+        except np.linalg.LinAlgError:
+            delta, _, _, _ = np.linalg.lstsq(hess, grad, rcond=None)
+            return delta
+
+
+def _fit_logistic_irls(Z_aug, y, weights, theta_prior, reg_diag, max_iter, use_dual=False):
     # Ref: Landwehr, Hall, & Frank (2005), Logistic Model Trees
     theta = theta_prior.copy()
-    d = theta.size
-    diag_idx = np.arange(d)
     obj = _logistic_objective(Z_aug, y, weights, theta, theta_prior, reg_diag)
 
     for _ in range(max_iter):
@@ -74,14 +111,7 @@ def _fit_logistic_irls(Z_aug, y, weights, theta_prior, reg_diag, max_iter):
         p = np.exp(-np.logaddexp(0.0, -eta))
         grad = Z_aug.T @ (weights * (p - y)) + reg_diag * (theta - theta_prior)
         s = weights * p * (1.0 - p)
-        z_weighted = Z_aug * np.sqrt(np.maximum(s, 0.0))[:, None]
-        hess = z_weighted.T @ z_weighted
-        hess[diag_idx, diag_idx] += reg_diag + 1e-6
-
-        try:
-            delta = np.linalg.solve(hess, grad)
-        except np.linalg.LinAlgError:
-            delta, _, _, _ = np.linalg.lstsq(hess, grad, rcond=None)
+        delta = _solve_newton_step(Z_aug, s, grad, reg_diag, use_dual=use_dual)
 
         dir_deriv = float(np.dot(grad, delta))
         if not np.isfinite(dir_deriv) or dir_deriv <= 1e-12:
@@ -225,6 +255,8 @@ class DecisionTreeC45:
         leaf_reg=10.0,
         root_reg=1.0,
         leaf_max_iter=15,
+        split_features=None,
+        leaf_use_dual=False,
     ):
         if max_depth is not None and (not isinstance(max_depth, (int, np.integer)) or max_depth < 0):
             raise ValueError("max_depth harus None atau bilangan bulat nonnegatif.")
@@ -267,12 +299,15 @@ class DecisionTreeC45:
         self.leaf_reg = float(leaf_reg)
         self.root_reg = float(root_reg)
         self.leaf_max_iter = int(leaf_max_iter)
+        self.split_features = None if split_features is None else list(split_features)
+        self.leaf_use_dual = bool(leaf_use_dual)
 
         self.classes_ = np.array([0, 1], dtype=np.int64)
         self.root_ = None
         self.n_features_in_ = 0
         self.feature_names_ = None
         self.categorical_indices_ = set()
+        self.split_indices_ = []
         self.cat_vocab_ = {}
         self.prior_ = 0.5
         self._root_weight_ = 0.0
@@ -346,9 +381,7 @@ class DecisionTreeC45:
     @staticmethod
     def _to_float_column(col_arr):
         kind = col_arr.dtype.kind
-        if kind in ("i", "u", "f"):
-            return np.ascontiguousarray(col_arr, dtype=np.float64)
-        if kind == "b":
+        if kind in ("i", "u", "f", "b"):
             return np.ascontiguousarray(col_arr, dtype=np.float64)
         out = np.empty(len(col_arr), dtype=np.float64)
         for i, v in enumerate(col_arr):
@@ -446,6 +479,26 @@ class DecisionTreeC45:
             codes[i] = vocab.get(k, -2)
         return codes, vocab
 
+    @staticmethod
+    def _resolve_feature_subset(items, col_names, n_cols, label):
+        name_to_idx = {name: idx for idx, name in enumerate(col_names)}
+        resolved = []
+        seen = set()
+        for item in items:
+            if isinstance(item, (int, np.integer)):
+                idx = int(item)
+                if idx < 0 or idx >= n_cols:
+                    raise ValueError(f"Indeks {label} di luar rentang: {idx}")
+            else:
+                key = str(item)
+                if key not in name_to_idx:
+                    raise ValueError(f"Nama {label} tidak ditemukan: {key}")
+                idx = name_to_idx[key]
+            if idx not in seen:
+                seen.add(idx)
+                resolved.append(idx)
+        return resolved
+
     def _prepare_columns(self, X, fitting):
         raw_cols, n_rows, col_names = self._extract_raw_columns(X, fitting=fitting)
         n_cols = len(raw_cols)
@@ -457,33 +510,45 @@ class DecisionTreeC45:
                     j for j, col in enumerate(raw_cols) if self._is_column_categorical(col)
                 }
             else:
-                name_to_idx = {name: idx for idx, name in enumerate(col_names)}
-                cat_idx = set()
-                for item in self.categorical_features:
-                    if isinstance(item, (int, np.integer)):
-                        idx = int(item)
-                        if idx < 0 or idx >= n_cols:
-                            raise ValueError(f"Indeks fitur kategorikal di luar rentang: {idx}")
-                        cat_idx.add(idx)
-                    else:
-                        key = str(item)
-                        if key not in name_to_idx:
-                            raise ValueError(f"Nama fitur kategorikal tidak ditemukan: {key}")
-                        cat_idx.add(name_to_idx[key])
-                self.categorical_indices_ = cat_idx
+                self.categorical_indices_ = set(
+                    self._resolve_feature_subset(
+                        self.categorical_features, col_names, n_cols, "fitur kategorikal"
+                    )
+                )
+
+            if self.split_features is None:
+                self.split_indices_ = list(range(n_cols))
+            else:
+                self.split_indices_ = sorted(
+                    self._resolve_feature_subset(
+                        self.split_features, col_names, n_cols, "fitur split"
+                    )
+                )
+                if not self.split_indices_:
+                    raise ValueError("split_features tidak boleh kosong.")
             self.cat_vocab_ = {}
 
-        prepared = []
-        for j, col in enumerate(raw_cols):
+        split_set = set(self.split_indices_)
+        prepared = [None] * n_cols
+        for j in self.split_indices_:
+            col = raw_cols[j]
             if j in self.categorical_indices_:
                 if fitting:
                     codes, vocab = self._encode_cat_column(col, vocab=None)
                     self.cat_vocab_[j] = vocab
                 else:
                     codes, _ = self._encode_cat_column(col, vocab=self.cat_vocab_.get(j, {}))
-                prepared.append(codes)
+                prepared[j] = codes
             else:
-                prepared.append(self._to_float_column(col))
+                prepared[j] = self._to_float_column(col)
+
+        if not fitting and self.root_ is not None:
+            # Pastikan fitur yang benar-benar digunakan pohon juga siap jika split_indices berubah
+            for j in self.cat_vocab_:
+                if j not in split_set and prepared[j] is None:
+                    codes, _ = self._encode_cat_column(raw_cols[j], vocab=self.cat_vocab_[j])
+                    prepared[j] = codes
+
         return prepared, raw_cols, n_rows
 
     def _prepare_lmt_matrix(self, raw_cols, n_rows, fitting):
@@ -498,53 +563,47 @@ class DecisionTreeC45:
                 self.lmt_stds_ = np.zeros(0, dtype=np.float64)
                 return np.zeros((n_rows, 0), dtype=np.float64)
 
-            Z = np.empty((n_rows, d), dtype=np.float64)
+            mat = np.column_stack(
+                [self._to_float_column(raw_cols[j]) for j in self.lmt_feature_indices_]
+            )
+            all_nan = np.all(np.isnan(mat), axis=0)
             medians = np.zeros(d, dtype=np.float64)
-            means = np.zeros(d, dtype=np.float64)
-            stds = np.zeros(d, dtype=np.float64)
+            valid_cols = ~all_nan
+            if np.any(valid_cols):
+                medians[valid_cols] = np.nanmedian(mat[:, valid_cols], axis=0)
+            nan_pos = np.isnan(mat)
+            if np.any(nan_pos):
+                mat[nan_pos] = np.take(medians, np.where(nan_pos)[1])
 
-            for k, feat_idx in enumerate(self.lmt_feature_indices_):
-                vals = self._to_float_column(raw_cols[feat_idx])
-                nan_mask = np.isnan(vals)
-                if np.all(nan_mask):
-                    med = 0.0
-                    imp = np.zeros(n_rows, dtype=np.float64)
-                elif np.any(nan_mask):
-                    med = float(np.nanmedian(vals))
-                    imp = np.where(nan_mask, med, vals)
-                else:
-                    med = float(np.median(vals))
-                    imp = vals
-                mu = float(np.mean(imp))
-                sd = float(np.std(imp))
-                medians[k] = med
-                means[k] = mu
-                if sd <= 1e-12:
-                    stds[k] = 0.0
-                    Z[:, k] = 0.0
-                else:
-                    stds[k] = sd
-                    Z[:, k] = np.clip((imp - mu) / sd, -10.0, 10.0)
-
+            means = np.mean(mat, axis=0)
+            stds = np.std(mat, axis=0)
+            safe_stds = np.where(stds <= 1e-12, 1.0, stds)
+            Z = np.where(
+                stds <= 1e-12,
+                0.0,
+                np.clip((mat - means) / safe_stds, -10.0, 10.0),
+            )
             self.lmt_medians_ = medians
             self.lmt_means_ = means
-            self.lmt_stds_ = stds
-            return Z
+            self.lmt_stds_ = np.where(stds <= 1e-12, 0.0, stds)
+            return np.ascontiguousarray(Z, dtype=np.float64)
 
         d = len(self.lmt_feature_indices_)
         if d == 0:
             return np.zeros((n_rows, 0), dtype=np.float64)
-        Z = np.empty((n_rows, d), dtype=np.float64)
-        for k, feat_idx in enumerate(self.lmt_feature_indices_):
-            sd = float(self.lmt_stds_[k])
-            if sd <= 0.0:
-                Z[:, k] = 0.0
-                continue
-            vals = self._to_float_column(raw_cols[feat_idx])
-            nan_mask = np.isnan(vals)
-            imp = np.where(nan_mask, self.lmt_medians_[k], vals) if np.any(nan_mask) else vals
-            Z[:, k] = np.clip((imp - self.lmt_means_[k]) / sd, -10.0, 10.0)
-        return Z
+        mat = np.column_stack(
+            [self._to_float_column(raw_cols[j]) for j in self.lmt_feature_indices_]
+        )
+        nan_pos = np.isnan(mat)
+        if np.any(nan_pos):
+            mat[nan_pos] = np.take(self.lmt_medians_, np.where(nan_pos)[1])
+        safe_stds = np.where(self.lmt_stds_ <= 0.0, 1.0, self.lmt_stds_)
+        Z = np.where(
+            self.lmt_stds_ <= 0.0,
+            0.0,
+            np.clip((mat - self.lmt_means_) / safe_stds, -10.0, 10.0),
+        )
+        return np.ascontiguousarray(Z, dtype=np.float64)
 
     def _node_proba(self, w1, w_tot):
         denom = w_tot + self.laplace_m
@@ -750,7 +809,7 @@ class DecisionTreeC45:
             return node
 
         candidates = []
-        for feat_idx in range(self.n_features_in_):
+        for feat_idx in self.split_indices_:
             if feat_idx in self.categorical_indices_:
                 cand = self._best_categorical_split(
                     cols[feat_idx],
@@ -914,7 +973,9 @@ class DecisionTreeC45:
         d = Z.shape[1]
         if d == 0 or self.root_ is None:
             return
-        Z_aug_all = np.hstack((Z, np.ones((Z.shape[0], 1), dtype=np.float64)))
+        Z_aug_all = np.ascontiguousarray(
+            np.hstack((Z, np.ones((Z.shape[0], 1), dtype=np.float64)))
+        )
         root_reg_diag = np.full(d + 1, self.root_reg, dtype=np.float64)
         root_reg_diag[-1] = 0.0
         child_reg_diag = np.full(d + 1, self.leaf_reg, dtype=np.float64)
@@ -924,7 +985,13 @@ class DecisionTreeC45:
             if is_root:
                 prior = np.zeros(d + 1, dtype=np.float64)
                 w_node, b_node = _fit_logistic_irls(
-                    Z_aug_all[idx], y[idx], weights, prior, root_reg_diag, self.leaf_max_iter
+                    Z_aug_all[idx],
+                    y[idx],
+                    weights,
+                    prior,
+                    root_reg_diag,
+                    self.leaf_max_iter,
+                    use_dual=self.leaf_use_dual,
                 )
             elif w_total >= self.min_samples_leaf and idx.size > 0:
                 w_node, b_node = _fit_logistic_irls(
@@ -934,6 +1001,7 @@ class DecisionTreeC45:
                     parent_theta,
                     child_reg_diag,
                     self.leaf_max_iter,
+                    use_dual=self.leaf_use_dual,
                 )
             else:
                 w_node = parent_theta[:-1].copy()
@@ -1182,6 +1250,7 @@ class DecisionTreeC45:
             "n_features_in": self.n_features_in_,
             "feature_names": self.feature_names_,
             "categorical_indices": sorted(self.categorical_indices_),
+            "split_indices": list(self.split_indices_),
             "cat_vocab": {str(k): v for k, v in self.cat_vocab_.items()},
             "prior": self.prior_,
             "root_weight": self._root_weight_,
@@ -1207,6 +1276,8 @@ class DecisionTreeC45:
                 "leaf_reg": self.leaf_reg,
                 "root_reg": self.root_reg,
                 "leaf_max_iter": self.leaf_max_iter,
+                "split_features": self.split_features,
+                "leaf_use_dual": self.leaf_use_dual,
             },
             "state": state,
         }
@@ -1229,6 +1300,9 @@ class DecisionTreeC45:
         model.n_features_in_ = int(state["n_features_in"])
         model.feature_names_ = state["feature_names"]
         model.categorical_indices_ = {int(i) for i in state["categorical_indices"]}
+        model.split_indices_ = [
+            int(i) for i in state.get("split_indices", list(range(model.n_features_in_)))
+        ]
         model.cat_vocab_ = {
             int(k): {str(ck): int(cv) for ck, cv in v.items()}
             for k, v in state["cat_vocab"].items()

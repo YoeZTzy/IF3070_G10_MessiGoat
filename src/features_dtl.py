@@ -81,11 +81,97 @@ def _abs_corr_with_y(mat, y_arr):
     mc = mat - np.mean(mat, axis=0)
     mnorm = np.linalg.norm(mc, axis=0)
     denom = mnorm * ynorm
-    corr = np.divide(mc.T @ yc, denom, out=np.zeros(mat.shape[1], dtype=np.float64), where=denom > 1e-12)
+    corr = np.divide(
+        mc.T @ yc,
+        denom,
+        out=np.zeros(mat.shape[1], dtype=np.float64),
+        where=denom > 1e-12,
+    )
     return np.abs(corr)
 
 
+def _univariate_auc_numpy(x, y_arr):
+    mask = ~np.isnan(x)
+    if int(np.count_nonzero(mask)) < 2:
+        return 0.5
+    xv = x[mask]
+    yv = y_arr[mask]
+    n1 = int(np.count_nonzero(yv == 1.0))
+    n0 = int(yv.size - n1)
+    if n1 == 0 or n0 == 0:
+        return 0.5
+    order = np.argsort(xv, kind="mergesort")
+    xs = xv[order]
+    ys = yv[order]
+    edges = np.flatnonzero(np.concatenate(([True], xs[1:] != xs[:-1], [True])))
+    starts = edges[:-1]
+    ends = edges[1:]
+    avg_ranks = 0.5 * (starts + ends - 1) + 1.0
+    ranks = np.repeat(avg_ranks, ends - starts)
+    sum_r1 = float(np.sum(ranks[ys == 1.0]))
+    return (sum_r1 - n1 * (n1 + 1.0) * 0.5) / (n1 * n0)
+
+
+def _quick_l2_logistic_weights(Z, y_arr, reg=10.0, n_iter=10):
+    n, d = Z.shape
+    Z_aug = np.hstack((Z, np.ones((n, 1), dtype=np.float64)))
+    theta = np.zeros(d + 1, dtype=np.float64)
+    reg_diag = np.full(d + 1, float(reg), dtype=np.float64)
+    reg_diag[-1] = 0.0
+    diag_idx = np.arange(d + 1)
+    for _ in range(n_iter):
+        eta = np.clip(Z_aug @ theta, -30.0, 30.0)
+        p = np.exp(-np.logaddexp(0.0, -eta))
+        grad = Z_aug.T @ (p - y_arr) + reg_diag * theta
+        s = p * (1.0 - p)
+        zw = Z_aug * np.sqrt(np.maximum(s, 0.0))[:, None]
+        hess = zw.T @ zw
+        hess[diag_idx, diag_idx] += reg_diag + 1e-5
+        try:
+            delta = np.linalg.solve(hess, grad)
+        except np.linalg.LinAlgError:
+            delta, _, _, _ = np.linalg.lstsq(hess, grad, rcond=None)
+        theta -= delta
+        if float(np.max(np.abs(delta))) < 1e-4:
+            break
+    return np.abs(theta[:-1])
+
+
+def _select_kmeanspp_landmarks(Z_w, m, rng):
+    # Ref: Arthur & Vassilvitskii (2007), k-means++
+    n = Z_w.shape[0]
+    m = min(m, n)
+    z_norm = np.sum(Z_w * Z_w, axis=1)
+    first = int(rng.integers(0, n))
+    chosen = [first]
+    chosen_mask = np.zeros(n, dtype=bool)
+    chosen_mask[first] = True
+
+    min_d = np.maximum(z_norm + z_norm[first] - 2.0 * (Z_w @ Z_w[first]), 0.0)
+    min_d[first] = 0.0
+
+    for _ in range(1, m):
+        total = float(min_d.sum())
+        if not np.isfinite(total) or total <= 1e-12:
+            rem = np.flatnonzero(~chosen_mask)
+            need = m - len(chosen)
+            if rem.size > 0 and need > 0:
+                extra = rng.choice(rem, size=min(need, rem.size), replace=False)
+                chosen.extend(int(i) for i in extra)
+            break
+        probs = min_d / total
+        nxt = int(rng.choice(n, p=probs))
+        chosen.append(nxt)
+        chosen_mask[nxt] = True
+        new_d = np.maximum(z_norm + z_norm[nxt] - 2.0 * (Z_w @ Z_w[nxt]), 0.0)
+        min_d = np.minimum(min_d, new_d)
+        min_d[chosen_mask] = 0.0
+
+    return Z_w[np.array(chosen, dtype=np.int64)].copy()
+
+
 # Ref: Williams & Seeger (2001), Nystrom Method for Kernel Approximation
+# Ref: Arthur & Vassilvitskii (2007), k-means++
 class DTLFeatureEngineer:
     def __init__(
         self,
@@ -96,10 +182,14 @@ class DTLFeatureEngineer:
         add_interactions=True,
         add_rank_features=False,
         add_spline_basis=False,
+        spline_top_k=25,
         n_knots=4,
+        add_pairwise_top_k=0,
         n_rbf_landmarks=0,
         rbf_gammas=(0.5, 1.5),
         rbf_use_feature_weights=False,
+        rbf_weight_mode=None,
+        rbf_weight_power=2.0,
         n_pca_components=0,
         random_state=42,
     ):
@@ -110,20 +200,28 @@ class DTLFeatureEngineer:
         self.add_interactions = bool(add_interactions)
         self.add_rank_features = bool(add_rank_features)
         self.add_spline_basis = bool(add_spline_basis)
+        self.spline_top_k = int(spline_top_k)
         self.n_knots = int(n_knots)
+        self.add_pairwise_top_k = int(add_pairwise_top_k)
         self.n_rbf_landmarks = int(n_rbf_landmarks)
         self.rbf_gammas = tuple(float(g) for g in rbf_gammas)
         self.rbf_use_feature_weights = bool(rbf_use_feature_weights)
+        self.rbf_weight_mode = rbf_weight_mode
+        self.rbf_weight_power = float(rbf_weight_power)
         self.n_pca_components = int(n_pca_components)
         self.random_state = int(random_state)
 
         self.is_fitted_ = False
         self.raw_cols_ = []
+        self.base_candidate_cols_ = []
+        self.base_feature_names_ = []
         self.missing_cols_ = []
         self.sentinel_cols_ = []
         self.rank_grids_ = {}
         self.spline_cols_ = []
         self.spline_knots_ = np.zeros(0, dtype=np.float64)
+        self.pairwise_cols_ = []
+        self.pairwise_nonbinary_ = set()
         self.rbf_binary_cols_ = []
         self.rbf_rank_cols_ = []
         self.rbf_bin_medians_ = None
@@ -185,6 +283,11 @@ class DTLFeatureEngineer:
             rank_map[col] = ranked
         return rank_map
 
+    def _resolve_rbf_weight_mode(self):
+        if self.rbf_weight_mode is not None:
+            return str(self.rbf_weight_mode)
+        return "corr" if self.rbf_use_feature_weights else "none"
+
     def _build_rbf_features(self, df, rank_map, y_arr, fitting):
         n_rows = len(df)
         if fitting:
@@ -234,7 +337,21 @@ class DTLFeatureEngineer:
         )
 
         if fitting:
-            if self.rbf_use_feature_weights and y_arr is not None:
+            mode = self._resolve_rbf_weight_mode()
+            if y_arr is not None and mode == "auc":
+                scores = np.array(
+                    [abs(_univariate_auc_numpy(Z_base[:, j], y_arr) - 0.5) for j in range(Z_base.shape[1])],
+                    dtype=np.float64,
+                )
+                w = np.maximum(scores, 0.02) ** self.rbf_weight_power
+                w = w / max(float(np.mean(w)), 1e-12)
+                self.rbf_col_weights_ = w
+            elif y_arr is not None and mode == "logistic":
+                w_lr = _quick_l2_logistic_weights(Z_base, y_arr, reg=10.0, n_iter=10)
+                w = np.maximum(w_lr, 0.02)
+                w = w / max(float(np.mean(w)), 1e-12)
+                self.rbf_col_weights_ = w
+            elif y_arr is not None and mode == "corr":
                 corrs = _abs_corr_with_y(Z_base, y_arr)
                 w = np.maximum(corrs, 0.05) ** 1.5
                 w = w / max(float(np.mean(w)), 1e-12)
@@ -246,19 +363,7 @@ class DTLFeatureEngineer:
 
         if fitting:
             rng = np.random.default_rng(self.random_state)
-            m = min(self.n_rbf_landmarks, n_rows)
-            if y_arr is not None and len(np.unique(y_arr)) == 2:
-                idx0 = np.flatnonzero(y_arr == 0.0)
-                idx1 = np.flatnonzero(y_arr == 1.0)
-                m1 = int(round(m * (idx1.size / n_rows)))
-                m1 = max(1, min(m1, idx1.size, m - 1)) if m >= 2 else min(m, idx1.size)
-                m0 = min(m - m1, idx0.size)
-                pick0 = rng.choice(idx0, size=m0, replace=False)
-                pick1 = rng.choice(idx1, size=m1, replace=False)
-                lm_idx = np.sort(np.concatenate((pick0, pick1)))
-            else:
-                lm_idx = np.sort(rng.choice(n_rows, size=m, replace=False))
-            self.rbf_landmarks_ = Z_w[lm_idx].copy()
+            self.rbf_landmarks_ = _select_kmeanspp_landmarks(Z_w, self.n_rbf_landmarks, rng)
 
             s_n = min(800, n_rows)
             s_idx = rng.choice(n_rows, size=s_n, replace=False)
@@ -279,13 +384,14 @@ class DTLFeatureEngineer:
         rbf_cols = {}
         for ig, gamma in enumerate(self.rbf_gammas):
             K = np.exp(-gamma * dist_sq / denom)
+            K = np.clip(np.nan_to_num(K, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
             for il in range(K.shape[1]):
                 rbf_cols[f"rbf_g{ig}_l{il}"] = K[:, il]
         return rbf_cols
 
     def _build_base_features(self, raw_df, y_arr, fitting):
         df = raw_df.copy()
-        extra = {}
+        base_extra = {}
 
         if fitting:
             self.missing_cols_ = [c for c in df.columns if df[c].isna().any()]
@@ -296,13 +402,13 @@ class DTLFeatureEngineer:
             neg_mask = df[col].to_numpy(dtype=np.float64) < 0.0
             neg_total += neg_mask.astype(np.float64)
             if self.add_missing_flags:
-                extra[f"{col}__unknown"] = neg_mask.astype(np.float64)
+                base_extra[f"{col}__unknown"] = neg_mask.astype(np.float64)
 
         if self.add_missing_flags:
             for col in self.missing_cols_:
-                extra[f"{col}__isna"] = df[col].isna().to_numpy(dtype=np.float64)
+                base_extra[f"{col}__isna"] = df[col].isna().to_numpy(dtype=np.float64)
             raw_na_count = df.isna().sum(axis=1).to_numpy(dtype=np.float64)
-            extra["total_missing_count"] = raw_na_count + neg_total
+            base_extra["total_missing_count"] = raw_na_count + neg_total
 
         if self.convert_sentinels:
             for col in self.sentinel_cols_:
@@ -312,81 +418,81 @@ class DTLFeatureEngineer:
         if self.add_domain_features:
             if {"panjang_hostname", "panjang_url"}.issubset(df.columns):
                 len_url_pos = df["panjang_url"].astype(np.float64).clip(lower=0.0)
-                extra["ratio_host_url"] = df["panjang_hostname"].astype(np.float64) / (len_url_pos + 1.0)
+                base_extra["ratio_host_url"] = df["panjang_hostname"].astype(np.float64) / (len_url_pos + 1.0)
 
             avail_special = [c for c in SPECIAL_CHAR_COLS if c in df.columns]
             if avail_special:
                 spec_sum = df[avail_special].astype(np.float64).sum(axis=1, min_count=1)
-                extra["special_char_sum"] = spec_sum
+                base_extra["special_char_sum"] = spec_sum
                 if "panjang_url" in df.columns:
                     len_url_pos = df["panjang_url"].astype(np.float64).clip(lower=0.0)
-                    extra["special_char_ratio"] = spec_sum / (len_url_pos + 1.0)
+                    base_extra["special_char_ratio"] = spec_sum / (len_url_pos + 1.0)
 
             if "panjang_url" in df.columns:
                 len_url_pos = df["panjang_url"].astype(np.float64).clip(lower=0.0)
                 if "jumlah_titik" in df.columns:
-                    extra["dots_per_len"] = df["jumlah_titik"].astype(np.float64) / (len_url_pos + 1.0)
+                    base_extra["dots_per_len"] = df["jumlah_titik"].astype(np.float64) / (len_url_pos + 1.0)
                 if "jumlah_garis_miring" in df.columns:
-                    extra["slashes_per_len"] = df["jumlah_garis_miring"].astype(np.float64) / (len_url_pos + 1.0)
+                    base_extra["slashes_per_len"] = df["jumlah_garis_miring"].astype(np.float64) / (len_url_pos + 1.0)
                 if "jumlah_tanda_hubung" in df.columns:
-                    extra["hyphens_per_len"] = df["jumlah_tanda_hubung"].astype(np.float64) / (len_url_pos + 1.0)
+                    base_extra["hyphens_per_len"] = df["jumlah_tanda_hubung"].astype(np.float64) / (len_url_pos + 1.0)
 
             if {"jumlah_subdomain", "jumlah_titik"}.issubset(df.columns):
-                extra["subdomains_per_dot"] = df["jumlah_subdomain"].astype(np.float64) / (
+                base_extra["subdomains_per_dot"] = df["jumlah_subdomain"].astype(np.float64) / (
                     df["jumlah_titik"].astype(np.float64).clip(lower=0.0) + 1.0
                 )
 
             if {"kata_terpanjang_mentah", "kata_terpendek_mentah"}.issubset(df.columns):
                 max_w = df["kata_terpanjang_mentah"].astype(np.float64)
                 min_w = df["kata_terpendek_mentah"].astype(np.float64)
-                extra["word_range_raw"] = max_w - min_w
-                extra["word_ratio_raw"] = max_w / (min_w.clip(lower=0.0) + 1.0)
+                base_extra["word_range_raw"] = max_w - min_w
+                base_extra["word_ratio_raw"] = max_w / (min_w.clip(lower=0.0) + 1.0)
 
             if {"kata_terpanjang_host", "rata_kata_host"}.issubset(df.columns):
-                extra["word_ratio_host"] = df["kata_terpanjang_host"].astype(np.float64) / (
+                base_extra["word_ratio_host"] = df["kata_terpanjang_host"].astype(np.float64) / (
                     df["rata_kata_host"].astype(np.float64).clip(lower=0.0) + 1e-5
                 )
 
             if {"rata_kata_path", "rata_kata_host"}.issubset(df.columns):
-                extra["diff_avg_word_path_host"] = (
+                base_extra["diff_avg_word_path_host"] = (
                     df["rata_kata_path"].astype(np.float64) - df["rata_kata_host"].astype(np.float64)
                 )
 
             if {"kata_terpanjang_path", "kata_terpanjang_host"}.issubset(df.columns):
-                extra["ratio_word_path_host"] = df["kata_terpanjang_path"].astype(np.float64) / (
+                base_extra["ratio_word_path_host"] = df["kata_terpanjang_path"].astype(np.float64) / (
                     df["kata_terpanjang_host"].astype(np.float64).clip(lower=0.0) + 1.0
                 )
 
             if {"rasio_hyperlink_internal", "rasio_hyperlink_eksternal"}.issubset(df.columns):
                 h_int = df["rasio_hyperlink_internal"].astype(np.float64)
                 h_ext = df["rasio_hyperlink_eksternal"].astype(np.float64)
-                extra["hyperlink_int_vs_ext"] = h_int - h_ext
-                extra["hyperlink_ratio_ext_to_int"] = h_ext / (h_int.clip(lower=0.0) + 1e-4)
+                base_extra["hyperlink_int_vs_ext"] = h_int - h_ext
+                base_extra["hyperlink_ratio_ext_to_int"] = h_ext / (h_int.clip(lower=0.0) + 1e-4)
 
             if {"rasio_media_internal", "rasio_media_eksternal"}.issubset(df.columns):
-                extra["media_int_vs_ext"] = (
+                base_extra["media_int_vs_ext"] = (
                     df["rasio_media_internal"].astype(np.float64)
                     - df["rasio_media_eksternal"].astype(np.float64)
                 )
 
             if "lalu_lintas_web" in df.columns:
-                extra["lalu_lintas_unranked"] = _safe_binary_flag(
+                base_extra["lalu_lintas_unranked"] = _safe_binary_flag(
                     df["lalu_lintas_web"], df["lalu_lintas_web"] == 0
                 )
             if "peringkat_halaman" in df.columns:
-                extra["peringkat_halaman_nol"] = _safe_binary_flag(
+                base_extra["peringkat_halaman_nol"] = _safe_binary_flag(
                     df["peringkat_halaman"], df["peringkat_halaman"] == 0
                 )
-                extra["peringkat_halaman_tinggi"] = _safe_binary_flag(
+                base_extra["peringkat_halaman_tinggi"] = _safe_binary_flag(
                     df["peringkat_halaman"], df["peringkat_halaman"] >= 10
                 )
             if "jumlah_hyperlink" in df.columns:
-                extra["jumlah_hyperlink_nol"] = _safe_binary_flag(
+                base_extra["jumlah_hyperlink_nol"] = _safe_binary_flag(
                     df["jumlah_hyperlink"], df["jumlah_hyperlink"] == 0
                 )
 
             if {"indeks_google", "peringkat_halaman", "lalu_lintas_web", "usia_domain"}.issubset(df.columns):
-                extra["domain_trust_score"] = (
+                base_extra["domain_trust_score"] = (
                     (1.0 - df["indeks_google"].astype(np.float64))
                     + (df["peringkat_halaman"].astype(np.float64) > 0.0).astype(np.float64)
                     + (df["lalu_lintas_web"].astype(np.float64) > 0.0).astype(np.float64)
@@ -395,8 +501,15 @@ class DTLFeatureEngineer:
 
             avail_risk = [c for c in RISK_FLAG_COLS if c in df.columns]
             if avail_risk:
-                extra["risk_flag_sum"] = df[avail_risk].astype(np.float64).sum(axis=1)
+                base_extra["risk_flag_sum"] = df[avail_risk].astype(np.float64).sum(axis=1)
 
+        if base_extra:
+            df = pd.concat([df, pd.DataFrame(base_extra, index=df.index)], axis=1)
+
+        if fitting:
+            self.base_candidate_cols_ = list(df.columns)
+
+        extra = {}
         if self.add_log_transforms:
             for col in LOG_TRANSFORM_COLS:
                 if col in df.columns:
@@ -462,7 +575,12 @@ class DTLFeatureEngineer:
         if extra:
             df = pd.concat([df, pd.DataFrame(extra, index=df.index)], axis=1)
 
-        need_ranks = self.add_rank_features or self.add_spline_basis or self.n_rbf_landmarks > 0
+        need_ranks = (
+            self.add_rank_features
+            or self.add_spline_basis
+            or self.add_pairwise_top_k > 0
+            or self.n_rbf_landmarks > 0
+        )
         rank_map = self._compute_rank_map(df, fitting=fitting) if need_ranks else {}
 
         nonlin_extra = {}
@@ -474,13 +592,16 @@ class DTLFeatureEngineer:
             if fitting:
                 self.spline_knots_ = np.linspace(0.0, 1.0, self.n_knots + 2)[1:-1]
                 cand_cols = list(rank_map.keys())
-                mat = np.column_stack([np.where(np.isnan(rank_map[c]), 0.5, rank_map[c]) for c in cand_cols])
                 if y_arr is not None:
-                    scores = _abs_corr_with_y(mat, y_arr)
+                    scores = np.array(
+                        [abs(_univariate_auc_numpy(rank_map[c], y_arr) - 0.5) for c in cand_cols],
+                        dtype=np.float64,
+                    )
                 else:
+                    mat = np.column_stack([np.where(np.isnan(rank_map[c]), 0.5, rank_map[c]) for c in cand_cols])
                     scores = np.var(mat, axis=0)
                 order = np.argsort(-scores, kind="mergesort")
-                self.spline_cols_ = [cand_cols[int(i)] for i in order[:25]]
+                self.spline_cols_ = [cand_cols[int(i)] for i in order[: self.spline_top_k]]
 
             for col in self.spline_cols_:
                 r = rank_map[col]
@@ -488,6 +609,40 @@ class DTLFeatureEngineer:
                     nonlin_extra[f"spline_{col}_k{ik + 1}"] = np.where(
                         np.isnan(r), np.nan, np.maximum(0.0, r - float(knot))
                     )
+
+        if self.add_pairwise_top_k > 0:
+            if fitting:
+                log_names = {f"log_{c}" for c in LOG_TRANSFORM_COLS}
+                cand_cols = [
+                    c
+                    for c in df.columns
+                    if c not in log_names
+                    and pd.api.types.is_numeric_dtype(df[c])
+                    and df[c].nunique(dropna=True) > 1
+                ]
+                scores = []
+                for c in cand_cols:
+                    vals = rank_map[c] if c in rank_map else df[c].to_numpy(dtype=np.float64)
+                    if y_arr is not None:
+                        scores.append(abs(_univariate_auc_numpy(vals, y_arr) - 0.5))
+                    else:
+                        v_imp = np.where(np.isnan(vals), 0.5, vals)
+                        scores.append(float(np.var(v_imp)))
+                order = np.argsort(-np.asarray(scores, dtype=np.float64), kind="mergesort")
+                self.pairwise_cols_ = [cand_cols[int(i)] for i in order[: self.add_pairwise_top_k]]
+                self.pairwise_nonbinary_ = {c for c in self.pairwise_cols_ if c in rank_map}
+
+            centered = []
+            for c in self.pairwise_cols_:
+                arr = rank_map[c] if c in rank_map else df[c].to_numpy(dtype=np.float64)
+                centered.append(arr - 0.5)
+
+            k_pw = len(self.pairwise_cols_)
+            for i in range(k_pw):
+                if self.pairwise_cols_[i] in self.pairwise_nonbinary_:
+                    nonlin_extra[f"sq_{i}"] = centered[i] * centered[i]
+                for j in range(i + 1, k_pw):
+                    nonlin_extra[f"pair_{i}_{j}"] = centered[i] * centered[j]
 
         if self.n_rbf_landmarks > 0:
             rbf_cols = self._build_rbf_features(df, rank_map, y_arr, fitting=fitting)
@@ -559,7 +714,9 @@ class DTLFeatureEngineer:
         feat_df = self._build_base_features(raw_df, y_arr, fitting=True)
 
         keep = [c for c in feat_df.columns if feat_df[c].nunique(dropna=True) > 1]
+        keep_set = set(keep)
         self.feature_names_ = keep
+        self.base_feature_names_ = [c for c in self.base_candidate_cols_ if c in keep_set]
         self.categorical_features_ = [
             c for c in keep if set(feat_df[c].dropna().unique()).issubset({0, 1, 0.0, 1.0})
         ]
