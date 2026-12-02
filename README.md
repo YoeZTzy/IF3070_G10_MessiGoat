@@ -69,7 +69,6 @@ Di setiap folder, `train.csv` berisi fitur dan target untuk pelatihan serta vali
 | [src/](src/) | Kode algoritma, perhitungan biaya klasifikasi, dan [paket preprocessing](src/preprocessing/) (`common.py`, `classification.py`, `regression.py`) |
 | [data/](data/) | Lokasi dataset Kaggle setelah diekstrak |
 | [output/](output/) | Metrik, grafik EDA & evaluasi, serta model/preprocessor tersimpan dari eksperimen |
-| [artefacts/](artefacts/) | *Screenshot* metrik beban komputasi (waktu & memori) untuk tiap algoritma |
 | [docs/](docs/) | Lokasi laporan akhir dalam format PDF |
 
 ## Pembagian tugas
