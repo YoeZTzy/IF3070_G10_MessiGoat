@@ -12,14 +12,34 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 DEFAULT_SEED = 42
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_data_dir(data_dir: str | Path) -> Path:
+    # Izinkan pemanggilan dari root proyek maupun dari dalam folder notebooks/.
+    path = Path(data_dir)
+    if path.is_dir():
+        return path
+    if not path.is_absolute():
+        fallback = PROJECT_ROOT / path
+        if fallback.is_dir():
+            return fallback
+    raise FileNotFoundError(
+        f"Folder dataset tidak ditemukan: {path}. Pastikan file CSV Kaggle sudah diekstrak ke lokasi tersebut."
+    )
 
 
 def load_csv_with_str_id(path: str | Path) -> pd.DataFrame:
     # Baca id sebagai string agar nol di depan tidak hilang.
-    df = pd.read_csv(Path(path), dtype={"id": str})
+    csv_path = Path(path)
+    if not csv_path.is_file():
+        raise FileNotFoundError(
+            f"File dataset tidak ditemukan: {csv_path}. Unduh dan ekstrak dataset Kaggle terlebih dahulu."
+        )
+    df = pd.read_csv(csv_path, dtype={"id": str})
     if "id" in df.columns:
         if df["id"].isna().any():
-            raise ValueError(f"Kolom 'id' pada {path} mengandung nilai kosong.")
+            raise ValueError(f"Kolom 'id' pada {csv_path} mengandung nilai kosong.")
         df["id"] = df["id"].astype(str)
     return df
 

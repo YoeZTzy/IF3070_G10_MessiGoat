@@ -18,6 +18,7 @@ from .common import (
     fit_scaler_and_pca,
     get_train_tune_val_split,
     load_csv_with_str_id,
+    resolve_data_dir,
 )
 
 # Nilai -1 pada fitur WHOIS menandakan informasi tidak tersedia.
@@ -307,7 +308,8 @@ def prepare_classification(
     **preprocessor_kwargs: Any,
 ) -> dict[str, Any]:
     # Split stratifikasi 60/20/20 kompatibel dengan antarmuka notebook klasifikasi.
-    train_df = load_csv_with_str_id(Path(data_dir) / "train.csv")
+    resolved_dir = resolve_data_dir(data_dir)
+    train_df = load_csv_with_str_id(resolved_dir / "train.csv")
     tr_df, tu_df, va_df, tr_idx, tu_idx, va_idx = get_train_tune_val_split(
         train_df,
         target_col="target",
@@ -326,6 +328,9 @@ def prepare_classification(
     X_train = preprocessor.fit_transform(tr_df)
     X_tune = preprocessor.transform(tu_df)
     X_val = preprocessor.transform(va_df)
+    cat_set = set(preprocessor.categorical_features_)
+    cat_indices = [i for i, col in enumerate(preprocessor.feature_names_) if col in cat_set]
+    num_indices = [i for i, col in enumerate(preprocessor.feature_names_) if col not in cat_set]
 
     return {
         "X_train": X_train,
@@ -341,6 +346,8 @@ def prepare_classification(
         "feature_names": list(preprocessor.feature_names_),
         "categorical_features": list(preprocessor.categorical_features_),
         "numeric_features": list(preprocessor.numeric_features_),
+        "categorical_indices": cat_indices,
+        "numeric_indices": num_indices,
         "preprocessor": preprocessor,
     }
 
@@ -353,7 +360,7 @@ def prepare_classification_submission(
     use_pca: bool = False,
     **preprocessor_kwargs: Any,
 ) -> dict[str, Any]:
-    data_path = Path(data_dir)
+    data_path = resolve_data_dir(data_dir)
     train_df = load_csv_with_str_id(data_path / "train.csv")
     test_df = load_csv_with_str_id(data_path / "test.csv")
 
@@ -365,6 +372,9 @@ def prepare_classification_submission(
     )
     X_train_full = preprocessor.fit_transform(train_df)
     X_test = preprocessor.transform(test_df)
+    cat_set = set(preprocessor.categorical_features_)
+    cat_indices = [i for i, col in enumerate(preprocessor.feature_names_) if col in cat_set]
+    num_indices = [i for i, col in enumerate(preprocessor.feature_names_) if col not in cat_set]
 
     return {
         "X_train_full": X_train_full,
@@ -374,5 +384,7 @@ def prepare_classification_submission(
         "feature_names": list(preprocessor.feature_names_),
         "categorical_features": list(preprocessor.categorical_features_),
         "numeric_features": list(preprocessor.numeric_features_),
+        "categorical_indices": cat_indices,
+        "numeric_indices": num_indices,
         "preprocessor": preprocessor,
     }

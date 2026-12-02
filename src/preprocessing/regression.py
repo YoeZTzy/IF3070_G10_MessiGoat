@@ -19,6 +19,7 @@ from .common import (
     get_train_tune_val_split,
     get_train_val_split,
     load_csv_with_str_id,
+    resolve_data_dir,
 )
 
 REGRESSION_CATEGORICAL_COLS = ("posisi_utama", "kaki_dominan", "tipe_badan")
@@ -153,8 +154,8 @@ class RegressionPreprocessor:
                 c
                 for c in df.columns
                 if c in REGRESSION_CATEGORICAL_COLS
-                or df[c].dtype == "object"
-                or str(df[c].dtype) == "str"
+                or pd.api.types.is_string_dtype(df[c])
+                or pd.api.types.is_object_dtype(df[c])
             ]
             self.missing_indicator_cols_ = [c for c in df.columns if df[c].isna().any()]
 
@@ -343,7 +344,8 @@ def prepare_regression(
     **preprocessor_kwargs: Any,
 ) -> dict[str, Any]:
     # Default split 60/20/20; set tune_size=0.0 untuk split 80/20.
-    train_df = load_csv_with_str_id(Path(data_dir) / "train.csv")
+    resolved_dir = resolve_data_dir(data_dir)
+    train_df = load_csv_with_str_id(resolved_dir / "train.csv")
     preprocessor = RegressionPreprocessor(
         use_pca=use_pca,
         random_state=seed,
@@ -407,7 +409,7 @@ def prepare_regression_submission(
     use_pca: bool = False,
     **preprocessor_kwargs: Any,
 ) -> dict[str, Any]:
-    data_path = Path(data_dir)
+    data_path = resolve_data_dir(data_dir)
     train_df = load_csv_with_str_id(data_path / "train.csv")
     test_df = load_csv_with_str_id(data_path / "test.csv")
 

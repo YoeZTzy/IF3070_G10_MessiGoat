@@ -11,6 +11,7 @@ from .common import (
     get_train_tune_val_split,
     get_train_val_split,
     load_csv_with_str_id,
+    resolve_data_dir,
 )
 from .regression import (
     ATTACK_ATTR_COLS,
@@ -31,6 +32,7 @@ from .regression import (
 
 __all__ = [
     "DEFAULT_SEED",
+    "resolve_data_dir",
     "load_csv_with_str_id",
     "get_train_val_split",
     "get_train_tune_val_split",
