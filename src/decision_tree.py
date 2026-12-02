@@ -74,8 +74,9 @@ def _fit_logistic_irls(Z_aug, y, weights, theta_prior, reg_diag, max_iter):
         p = np.exp(-np.logaddexp(0.0, -eta))
         grad = Z_aug.T @ (weights * (p - y)) + reg_diag * (theta - theta_prior)
         s = weights * p * (1.0 - p)
-        hess = (Z_aug.T * s) @ Z_aug
-        hess[diag_idx, diag_idx] += reg_diag + 1e-8
+        z_weighted = Z_aug * np.sqrt(np.maximum(s, 0.0))[:, None]
+        hess = z_weighted.T @ z_weighted
+        hess[diag_idx, diag_idx] += reg_diag + 1e-6
 
         try:
             delta = np.linalg.solve(hess, grad)
@@ -98,7 +99,7 @@ def _fit_logistic_irls(Z_aug, y, weights, theta_prior, reg_diag, max_iter):
                 break
             step *= 0.5
 
-        if not accepted or step * float(np.max(np.abs(delta))) < 1e-6:
+        if not accepted or step * float(np.max(np.abs(delta))) < 1e-4:
             break
 
     return theta[:-1].copy(), float(theta[-1])
@@ -223,7 +224,7 @@ class DecisionTreeC45:
         leaf_model="constant",
         leaf_reg=10.0,
         root_reg=1.0,
-        leaf_max_iter=20,
+        leaf_max_iter=15,
     ):
         if max_depth is not None and (not isinstance(max_depth, (int, np.integer)) or max_depth < 0):
             raise ValueError("max_depth harus None atau bilangan bulat nonnegatif.")

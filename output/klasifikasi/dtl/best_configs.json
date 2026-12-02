@@ -40,43 +40,52 @@
   },
   "single_tree_lmt": {
     "cv_5fold": {
-      "avg_leaves": 7.0,
-      "avg_nodes": 13.0,
-      "avg_time": 0.8327239598613232,
-      "mean_auc": 0.9853071357169434,
-      "n_features": 104,
-      "oof_auc": 0.985293684256208,
-      "std_auc": 0.0020491676075453263
+      "avg_leaves": 10.6,
+      "avg_nodes": 20.2,
+      "avg_time": 1.7088364199735224,
+      "mean_auc": 0.9872750805180118,
+      "n_features": 331,
+      "oof_auc": 0.9873469877028106,
+      "std_auc": 0.0015992223472363356
     },
     "fe_kwargs": {
-      "add_domain_features": false,
-      "add_interactions": false,
-      "add_log_transforms": false,
+      "add_domain_features": true,
+      "add_interactions": true,
+      "add_log_transforms": true,
       "add_missing_flags": true,
       "add_rank_features": true,
+      "add_spline_basis": true,
       "convert_sentinels": true,
-      "n_pca_components": 0
+      "n_knots": 4,
+      "n_pca_components": 0,
+      "n_rbf_landmarks": 0,
+      "random_state": 42,
+      "rbf_gammas": [
+        0.5,
+        1.5
+      ],
+      "rbf_use_feature_weights": false
     },
     "model_kwargs": {
       "ccp_alpha": 0.0,
       "criterion": "gain_ratio",
-      "leaf_max_iter": 20,
+      "leaf_max_iter": 15,
       "leaf_model": "logistic",
-      "leaf_reg": 100.0,
-      "max_depth": 3,
-      "min_samples_leaf": 250,
-      "root_reg": 1.0
+      "leaf_reg": 600.0,
+      "max_depth": 4,
+      "min_samples_leaf": 150,
+      "root_reg": 10.0
     },
     "team_split": {
-      "depth": 3,
-      "f1": 0.9409571162212554,
-      "leaves": 7,
-      "nodes": 13,
-      "precision": 0.9427148194271482,
-      "recall": 0.9392059553349876,
-      "time_s": 0.6819792999885976,
-      "tune_auc": 0.986081981358686,
-      "val_auc": 0.9833072978940799
+      "depth": 4,
+      "f1": 0.9437924644842496,
+      "leaves": 9,
+      "nodes": 17,
+      "precision": 0.939729397293973,
+      "recall": 0.9478908188585607,
+      "time_s": 1.6423086000140756,
+      "tune_auc": 0.9882617246713672,
+      "val_auc": 0.985453280620627
     }
   }
 }

@@ -56,21 +56,6 @@ LOG_TRANSFORM_COLS = (
     "jumlah_css_eksternal",
 )
 
-RANK_TRANSFORM_COLS = (
-    "jumlah_hyperlink",
-    "usia_domain",
-    "lalu_lintas_web",
-    "panjang_url",
-    "panjang_hostname",
-    "rasio_digit_url",
-    "kata_terpanjang_mentah",
-    "kata_terpanjang_path",
-    "durasi_registrasi_domain",
-    "rasio_hyperlink_internal",
-    "rasio_hyperlink_eksternal",
-    "rasio_redirect_eksternal",
-)
-
 
 def _safe_log1p(series):
     vals = series.to_numpy(dtype=np.float64, copy=True)
@@ -88,6 +73,19 @@ def _safe_binary_flag(series, cond):
     return out
 
 
+def _abs_corr_with_y(mat, y_arr):
+    yc = y_arr - float(np.mean(y_arr))
+    ynorm = float(np.linalg.norm(yc))
+    if ynorm <= 1e-12:
+        return np.zeros(mat.shape[1], dtype=np.float64)
+    mc = mat - np.mean(mat, axis=0)
+    mnorm = np.linalg.norm(mc, axis=0)
+    denom = mnorm * ynorm
+    corr = np.divide(mc.T @ yc, denom, out=np.zeros(mat.shape[1], dtype=np.float64), where=denom > 1e-12)
+    return np.abs(corr)
+
+
+# Ref: Williams & Seeger (2001), Nystrom Method for Kernel Approximation
 class DTLFeatureEngineer:
     def __init__(
         self,
@@ -97,7 +95,13 @@ class DTLFeatureEngineer:
         add_log_transforms=True,
         add_interactions=True,
         add_rank_features=False,
+        add_spline_basis=False,
+        n_knots=4,
+        n_rbf_landmarks=0,
+        rbf_gammas=(0.5, 1.5),
+        rbf_use_feature_weights=False,
         n_pca_components=0,
+        random_state=42,
     ):
         self.add_missing_flags = bool(add_missing_flags)
         self.convert_sentinels = bool(convert_sentinels)
@@ -105,13 +109,29 @@ class DTLFeatureEngineer:
         self.add_log_transforms = bool(add_log_transforms)
         self.add_interactions = bool(add_interactions)
         self.add_rank_features = bool(add_rank_features)
+        self.add_spline_basis = bool(add_spline_basis)
+        self.n_knots = int(n_knots)
+        self.n_rbf_landmarks = int(n_rbf_landmarks)
+        self.rbf_gammas = tuple(float(g) for g in rbf_gammas)
+        self.rbf_use_feature_weights = bool(rbf_use_feature_weights)
         self.n_pca_components = int(n_pca_components)
+        self.random_state = int(random_state)
 
         self.is_fitted_ = False
         self.raw_cols_ = []
         self.missing_cols_ = []
         self.sentinel_cols_ = []
         self.rank_grids_ = {}
+        self.spline_cols_ = []
+        self.spline_knots_ = np.zeros(0, dtype=np.float64)
+        self.rbf_binary_cols_ = []
+        self.rbf_rank_cols_ = []
+        self.rbf_bin_medians_ = None
+        self.rbf_means_ = None
+        self.rbf_stds_ = None
+        self.rbf_col_weights_ = None
+        self.rbf_landmarks_ = None
+        self.rbf_d_med_ = 1.0
         self.pca_cols_ = []
         self.pca_medians_ = None
         self.pca_means_ = None
@@ -135,7 +155,135 @@ class DTLFeatureEngineer:
             frame = frame[self.raw_cols_].copy()
         return frame
 
-    def _build_base_features(self, raw_df, fitting):
+    def _compute_rank_map(self, df, fitting):
+        if fitting:
+            self.rank_grids_ = {}
+            log_names = {f"log_{c}" for c in LOG_TRANSFORM_COLS}
+            for col in df.columns:
+                if col in log_names or not pd.api.types.is_numeric_dtype(df[col]):
+                    continue
+                vals = df[col].to_numpy(dtype=np.float64)
+                valid = vals[~np.isnan(vals)]
+                if valid.size == 0:
+                    continue
+                uvals = np.unique(valid)
+                if uvals.size <= 2 and set(uvals.tolist()).issubset({0.0, 1.0}):
+                    continue
+                if uvals.size <= 1:
+                    continue
+                self.rank_grids_[col] = np.sort(valid)
+
+        rank_map = {}
+        for col, grid in self.rank_grids_.items():
+            vals = df[col].to_numpy(dtype=np.float64)
+            mask = ~np.isnan(vals)
+            ranked = np.full(vals.shape, np.nan, dtype=np.float64)
+            if np.any(mask):
+                lo = np.searchsorted(grid, vals[mask], side="left")
+                hi = np.searchsorted(grid, vals[mask], side="right")
+                ranked[mask] = (lo + hi) / (2.0 * grid.size)
+            rank_map[col] = ranked
+        return rank_map
+
+    def _build_rbf_features(self, df, rank_map, y_arr, fitting):
+        n_rows = len(df)
+        if fitting:
+            self.rbf_rank_cols_ = list(self.rank_grids_.keys())
+            rank_set = set(self.rbf_rank_cols_)
+            self.rbf_binary_cols_ = [
+                c
+                for c in df.columns
+                if c not in rank_set
+                and pd.api.types.is_numeric_dtype(df[c])
+                and set(df[c].dropna().unique()).issubset({0, 1, 0.0, 1.0})
+                and df[c].nunique(dropna=True) > 1
+            ]
+
+        blocks = []
+        if self.rbf_binary_cols_:
+            bin_mat = df[self.rbf_binary_cols_].to_numpy(dtype=np.float64, copy=True)
+            if fitting:
+                med = np.nanmedian(bin_mat, axis=0)
+                self.rbf_bin_medians_ = np.where(np.isnan(med), 0.0, med)
+            nan_pos = np.isnan(bin_mat)
+            if np.any(nan_pos):
+                bin_mat[nan_pos] = np.take(self.rbf_bin_medians_, np.where(nan_pos)[1])
+            blocks.append(bin_mat)
+
+        if self.rbf_rank_cols_:
+            rank_mat = np.column_stack([rank_map[c] for c in self.rbf_rank_cols_]).astype(np.float64)
+            nan_pos = np.isnan(rank_mat)
+            if np.any(nan_pos):
+                rank_mat[nan_pos] = 0.5
+            blocks.append(rank_mat)
+
+        if not blocks:
+            return {}
+
+        base_mat = np.hstack(blocks)
+        if fitting:
+            mu = np.mean(base_mat, axis=0)
+            sd = np.std(base_mat, axis=0)
+            self.rbf_means_ = mu
+            self.rbf_stds_ = sd
+        safe_sd = np.where(self.rbf_stds_ <= 1e-12, 1.0, self.rbf_stds_)
+        Z_base = np.where(
+            self.rbf_stds_ <= 1e-12,
+            0.0,
+            np.clip((base_mat - self.rbf_means_) / safe_sd, -10.0, 10.0),
+        )
+
+        if fitting:
+            if self.rbf_use_feature_weights and y_arr is not None:
+                corrs = _abs_corr_with_y(Z_base, y_arr)
+                w = np.maximum(corrs, 0.05) ** 1.5
+                w = w / max(float(np.mean(w)), 1e-12)
+                self.rbf_col_weights_ = w
+            else:
+                self.rbf_col_weights_ = np.ones(Z_base.shape[1], dtype=np.float64)
+
+        Z_w = Z_base * self.rbf_col_weights_
+
+        if fitting:
+            rng = np.random.default_rng(self.random_state)
+            m = min(self.n_rbf_landmarks, n_rows)
+            if y_arr is not None and len(np.unique(y_arr)) == 2:
+                idx0 = np.flatnonzero(y_arr == 0.0)
+                idx1 = np.flatnonzero(y_arr == 1.0)
+                m1 = int(round(m * (idx1.size / n_rows)))
+                m1 = max(1, min(m1, idx1.size, m - 1)) if m >= 2 else min(m, idx1.size)
+                m0 = min(m - m1, idx0.size)
+                pick0 = rng.choice(idx0, size=m0, replace=False)
+                pick1 = rng.choice(idx1, size=m1, replace=False)
+                lm_idx = np.sort(np.concatenate((pick0, pick1)))
+            else:
+                lm_idx = np.sort(rng.choice(n_rows, size=m, replace=False))
+            self.rbf_landmarks_ = Z_w[lm_idx].copy()
+
+            s_n = min(800, n_rows)
+            s_idx = rng.choice(n_rows, size=s_n, replace=False)
+            S = Z_w[s_idx]
+            sn2 = np.sum(S * S, axis=1, keepdims=True)
+            pair_d = np.maximum(sn2 + sn2.T - 2.0 * (S @ S.T), 0.0)
+            iu, ju = np.triu_indices(s_n, k=1)
+            pos_d = pair_d[iu, ju]
+            pos_d = pos_d[pos_d > 0.0]
+            self.rbf_d_med_ = float(np.median(pos_d)) if pos_d.size > 0 else 1.0
+
+        L = self.rbf_landmarks_
+        z_norm = np.sum(Z_w * Z_w, axis=1, keepdims=True)
+        l_norm = np.sum(L * L, axis=1)
+        dist_sq = np.maximum(z_norm + l_norm - 2.0 * (Z_w @ L.T), 0.0)
+        denom = self.rbf_d_med_ + 1e-8
+
+        rbf_cols = {}
+        for ig, gamma in enumerate(self.rbf_gammas):
+            K = np.exp(-gamma * dist_sq / denom)
+            for il in range(K.shape[1]):
+                rbf_cols[f"rbf_g{ig}_l{il}"] = K[:, il]
+        return rbf_cols
+
+    def _build_base_features(self, raw_df, y_arr, fitting):
         df = raw_df.copy()
         extra = {}
 
@@ -145,7 +293,7 @@ class DTLFeatureEngineer:
 
         neg_total = np.zeros(len(df), dtype=np.float64)
         for col in self.sentinel_cols_:
-            neg_mask = (df[col].to_numpy(dtype=np.float64) < 0.0)
+            neg_mask = df[col].to_numpy(dtype=np.float64) < 0.0
             neg_total += neg_mask.astype(np.float64)
             if self.add_missing_flags:
                 extra[f"{col}__unknown"] = neg_mask.astype(np.float64)
@@ -258,6 +406,7 @@ class DTLFeatureEngineer:
             log_hyp = _safe_log1p(df["jumlah_hyperlink"]) if "jumlah_hyperlink" in df.columns else None
             log_usia = _safe_log1p(df["usia_domain"]) if "usia_domain" in df.columns else None
             log_traffic = _safe_log1p(df["lalu_lintas_web"]) if "lalu_lintas_web" in df.columns else None
+            gidx = df["indeks_google"].to_numpy(dtype=np.float64) if "indeks_google" in df.columns else None
 
             if log_hyp is not None and "peringkat_halaman" in df.columns:
                 pr = df["peringkat_halaman"].to_numpy(dtype=np.float64)
@@ -265,15 +414,29 @@ class DTLFeatureEngineer:
             if log_usia is not None and "peringkat_halaman" in df.columns:
                 pr = df["peringkat_halaman"].to_numpy(dtype=np.float64)
                 extra["inter_log_usia_x_pagerank"] = log_usia * (pr + 1.0)
-            if {"indeks_google", "rasio_digit_url"}.issubset(df.columns):
-                extra["inter_gidx_x_digit_url"] = (
-                    df["indeks_google"].to_numpy(dtype=np.float64)
-                    * df["rasio_digit_url"].to_numpy(dtype=np.float64)
-                )
-            if log_hyp is not None and "indeks_google" in df.columns:
-                extra["inter_not_gidx_x_log_hyp"] = (
-                    (1.0 - df["indeks_google"].to_numpy(dtype=np.float64)) * log_hyp
-                )
+            if gidx is not None and "rasio_digit_url" in df.columns:
+                extra["inter_gidx_x_digit_url"] = gidx * df["rasio_digit_url"].to_numpy(dtype=np.float64)
+            if gidx is not None and log_hyp is not None:
+                extra["inter_gidx_x_log_hyp"] = gidx * log_hyp
+                extra["inter_not_gidx_x_log_hyp"] = (1.0 - gidx) * log_hyp
+            if gidx is not None and log_usia is not None:
+                extra["inter_gidx_x_log_usia"] = gidx * log_usia
+                extra["inter_not_gidx_x_log_usia"] = (1.0 - gidx) * log_usia
+            if gidx is not None and log_traffic is not None:
+                extra["inter_gidx_x_log_traffic"] = gidx * log_traffic
+                extra["inter_not_gidx_x_log_traffic"] = (1.0 - gidx) * log_traffic
+            if gidx is not None and "peringkat_halaman" in df.columns:
+                pr = df["peringkat_halaman"].to_numpy(dtype=np.float64)
+                extra["inter_gidx_x_pagerank"] = gidx * (pr + 1.0)
+                extra["inter_not_gidx_x_pagerank"] = (1.0 - gidx) * (pr + 1.0)
+            if gidx is not None and "rasio_hyperlink_internal" in df.columns:
+                extra["inter_gidx_x_int_hyp"] = gidx * df["rasio_hyperlink_internal"].to_numpy(dtype=np.float64)
+            if gidx is not None and "rasio_hyperlink_eksternal" in df.columns:
+                extra["inter_gidx_x_ext_hyp"] = gidx * df["rasio_hyperlink_eksternal"].to_numpy(dtype=np.float64)
+            if gidx is not None and "domain_di_judul" in df.columns:
+                dt = df["domain_di_judul"].to_numpy(dtype=np.float64)
+                extra["inter_gidx_x_dom_title"] = gidx * dt
+                extra["inter_not_gidx_x_dom_title"] = (1.0 - gidx) * dt
             if {"rasio_digit_url", "panjang_url"}.issubset(df.columns):
                 extra["inter_digit_url_x_len_url"] = (
                     df["rasio_digit_url"].to_numpy(dtype=np.float64)
@@ -289,15 +452,6 @@ class DTLFeatureEngineer:
                 extra["inter_int_hyp_x_log_hyp"] = (
                     df["rasio_hyperlink_internal"].to_numpy(dtype=np.float64) * log_hyp
                 )
-            if {"indeks_google", "peringkat_halaman"}.issubset(df.columns):
-                extra["inter_gidx_x_pagerank"] = (
-                    df["indeks_google"].to_numpy(dtype=np.float64)
-                    * (df["peringkat_halaman"].to_numpy(dtype=np.float64) + 1.0)
-                )
-            if log_usia is not None and "indeks_google" in df.columns:
-                extra["inter_not_gidx_x_log_usia"] = (
-                    (1.0 - df["indeks_google"].to_numpy(dtype=np.float64)) * log_usia
-                )
             if log_hyp is not None and "rasio_redirect_eksternal" in df.columns:
                 extra["inter_ext_redir_x_log_hyp"] = (
                     df["rasio_redirect_eksternal"].to_numpy(dtype=np.float64) * log_hyp
@@ -305,27 +459,42 @@ class DTLFeatureEngineer:
             if log_usia is not None and log_hyp is not None:
                 extra["inter_log_usia_x_log_hyp"] = log_usia * log_hyp
 
-        if self.add_rank_features:
-            if fitting:
-                self.rank_grids_ = {}
-                for col in RANK_TRANSFORM_COLS:
-                    if col in df.columns:
-                        vals = df[col].to_numpy(dtype=np.float64)
-                        valid = vals[~np.isnan(vals)]
-                        if valid.size > 0:
-                            self.rank_grids_[col] = np.sort(valid)
-            for col, grid in self.rank_grids_.items():
-                vals = df[col].to_numpy(dtype=np.float64)
-                mask = ~np.isnan(vals)
-                ranked = np.full(vals.shape, np.nan, dtype=np.float64)
-                if np.any(mask):
-                    lo = np.searchsorted(grid, vals[mask], side="left")
-                    hi = np.searchsorted(grid, vals[mask], side="right")
-                    ranked[mask] = (lo + hi) / (2.0 * grid.size)
-                extra[f"rank_{col}"] = ranked
-
         if extra:
             df = pd.concat([df, pd.DataFrame(extra, index=df.index)], axis=1)
+
+        need_ranks = self.add_rank_features or self.add_spline_basis or self.n_rbf_landmarks > 0
+        rank_map = self._compute_rank_map(df, fitting=fitting) if need_ranks else {}
+
+        nonlin_extra = {}
+        if self.add_rank_features:
+            for col, arr in rank_map.items():
+                nonlin_extra[f"rank_{col}"] = arr
+
+        if self.add_spline_basis and rank_map:
+            if fitting:
+                self.spline_knots_ = np.linspace(0.0, 1.0, self.n_knots + 2)[1:-1]
+                cand_cols = list(rank_map.keys())
+                mat = np.column_stack([np.where(np.isnan(rank_map[c]), 0.5, rank_map[c]) for c in cand_cols])
+                if y_arr is not None:
+                    scores = _abs_corr_with_y(mat, y_arr)
+                else:
+                    scores = np.var(mat, axis=0)
+                order = np.argsort(-scores, kind="mergesort")
+                self.spline_cols_ = [cand_cols[int(i)] for i in order[:25]]
+
+            for col in self.spline_cols_:
+                r = rank_map[col]
+                for ik, knot in enumerate(self.spline_knots_):
+                    nonlin_extra[f"spline_{col}_k{ik + 1}"] = np.where(
+                        np.isnan(r), np.nan, np.maximum(0.0, r - float(knot))
+                    )
+
+        if self.n_rbf_landmarks > 0:
+            rbf_cols = self._build_rbf_features(df, rank_map, y_arr, fitting=fitting)
+            nonlin_extra.update(rbf_cols)
+
+        if nonlin_extra:
+            df = pd.concat([df, pd.DataFrame(nonlin_extra, index=df.index)], axis=1)
 
         if self.n_pca_components > 0:
             if fitting:
@@ -346,7 +515,6 @@ class DTLFeatureEngineer:
                 k = min(self.n_pca_components, Z.shape[0], Z.shape[1])
                 _, _, vt = np.linalg.svd(Z, full_matrices=False)
                 comps = vt[:k].T.copy()
-                # Kunci tanda tiap vektor eigen agar deterministik lintas platform
                 for j in range(k):
                     pivot = int(np.argmax(np.abs(comps[:, j])))
                     if comps[pivot, j] < 0.0:
@@ -379,10 +547,16 @@ class DTLFeatureEngineer:
 
         return df
 
-    def fit(self, df):
+    def fit(self, df, y=None):
         self.is_fitted_ = False
         raw_df = self._clean_input(df, fitting=True)
-        feat_df = self._build_base_features(raw_df, fitting=True)
+        y_arr = None
+        if y is not None:
+            y_arr = np.asarray(y, dtype=np.float64)
+            if y_arr.ndim != 1 or len(y_arr) != len(raw_df):
+                raise ValueError("y harus berupa vektor 1D dengan panjang sama dengan df.")
+
+        feat_df = self._build_base_features(raw_df, y_arr, fitting=True)
 
         keep = [c for c in feat_df.columns if feat_df[c].nunique(dropna=True) > 1]
         self.feature_names_ = keep
@@ -398,8 +572,8 @@ class DTLFeatureEngineer:
         if not self.is_fitted_:
             raise RuntimeError("Jalankan fit() sebelum memanggil transform().")
         raw_df = self._clean_input(df, fitting=False)
-        feat_df = self._build_base_features(raw_df, fitting=False)
+        feat_df = self._build_base_features(raw_df, None, fitting=False)
         return feat_df[self.feature_names_].copy()
 
-    def fit_transform(self, df):
-        return self.fit(df).transform(df)
+    def fit_transform(self, df, y=None):
+        return self.fit(df, y=y).transform(df)
