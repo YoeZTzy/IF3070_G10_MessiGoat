@@ -7,7 +7,7 @@ Tugas Besar II IF3070 Dasar Inteligensi Artifisial 2026/2027, Institut Teknologi
 | Klasifikasi situs phishing | Probabilitas sebuah situs merupakan phishing berdasarkan karakteristik URL dan halaman | Decision Tree C4.5, Logistic Regression, Naive Bayes | ROC AUC |
 | Regresi rating pemain sepak bola | Rating keseluruhan pemain berdasarkan profil serta atribut teknis, fisik, dan kiper | Linear Regression, termasuk regularisasi L1 dan L2 | RMSE |
 
-**Status implementasi.** Demo Logistic Regression sudah dapat dijalankan dengan data sintetis. Demo membandingkan empat varian (tanpa regularisasi, L1, L2, dan Elastic Net) dan mengukur dampak perubahan ambang keputusan saat biaya meloloskan situs phishing dua kali biaya salah menandai situs sah. Pipeline dataset kompetisi, C4.5, Naive Bayes, dan eksperimen regresi masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
+**Status implementasi.** Pipeline preprocessing anti-*data leakage* (`src/preprocessing/`), eksplorasi data (EDA) klasifikasi & regresi, serta eksperimen Logistic Regression dan analisis *cost-sensitive* telah berjalan pada dataset kompetisi asli (`notebooks/01_klasifikasi.ipynb`) maupun mode demo sintetis. Kerangka lengkap beserta EDA & pipeline terstandarisasi untuk regresi telah tersedia pada `notebooks/02_regresi.ipynb`. Implementasi C4.5, Naive Bayes, evaluasi gabungan, dan Linear Regression *from scratch* masih dalam tahap pengembangan. [Spesifikasi tugas besar](https://docs.google.com/document/d/1-w5P6TvGS_3lrjkK7cig1UhddBKqknNzNtNxUPIeC_4/edit?usp=sharing)
 
 ## Menjalankan demo
 
@@ -29,9 +29,26 @@ python3.13 -m venv .venv
 .venv/bin/python -m jupyterlab
 ```
 
-1. Buka [notebook klasifikasi](notebooks/01_klasifikasi.ipynb). Pengaturan bawaan `PAKAI_DATA_TIM = False` dan `BUAT_SUBMISSION = False` menjalankan demo tanpa unduhan dataset.
-2. Pilih **Kernel → Restart Kernel and Run All Cells**. Notebook melatih model, memilih konfigurasi pada data tuning, lalu mengevaluasinya pada data validasi akhir.
-3. Periksa `output/demo/logistic/metrik.csv` untuk perbandingan dengan scikit-learn dan `roc_auc.png` untuk kurva ROC. Dalam folder yang sama, `cost_sensitive.csv` dan `cost_sensitive.png` menunjukkan perubahan jumlah kesalahan dan biaya saat ambang keputusan diubah.
+1. Buka [notebook klasifikasi](notebooks/01_klasifikasi.ipynb) atau [notebook regresi](notebooks/02_regresi.ipynb). Pada notebook klasifikasi, `PAKAI_DATA_TIM` otomatis bernilai `True` apabila `data/klasifikasi/train.csv` tersedia, dan otomatis beralih ke mode demo sintetis bila dataset belum diunduh.
+2. Pilih **Kernel → Restart Kernel and Run All Cells**. Notebook menjalankan EDA, split terkunci (`SEED = 42`), pipeline preprocessing anti-*data leakage*, pelatihan model, tuning, validasi akhir, dan verifikasi `save`/`load`.
+3. Periksa `output/klasifikasi/eda/` dan `output/regresi/eda/` untuk grafik EDA. Untuk hasil Logistic Regression, periksa `output/klasifikasi/logistic/metrik.csv` (atau `output/demo/logistic/` pada mode demo), `roc_auc.png`, `cost_sensitive.csv`, dan `cost_sensitive.png`.
+
+## Antarmuka Pipeline (`src/preprocessing/`)
+
+Seluruh algoritma memakai fungsi yang sama agar split dan urutan `val_ids` identik:
+
+```python
+from src import preprocessing
+
+# Klasifikasi (Logistic Regression & Naive Bayes: matriks numerik terstandarisasi)
+clf_lin = preprocessing.prepare_classification("data/klasifikasi", seed=42, mode="linear")
+
+# Klasifikasi (Decision Tree C4.5: mempertahankan NaN + metadata kategorikal/numerik)
+clf_dtl = preprocessing.prepare_classification("data/klasifikasi", seed=42, mode="dtl")
+
+# Regresi (Linear Regression: fitur numerik terstandarisasi + fitur domain)
+reg_data = preprocessing.prepare_regression("data/regresi", seed=42)
+```
 
 ## Dataset kompetisi
 
@@ -49,9 +66,9 @@ Di setiap folder, `train.csv` berisi fitur dan target untuk pelatihan serta vali
 | Lokasi | Isi |
 | --- | --- |
 | [notebooks/](notebooks/) | [Eksperimen klasifikasi](notebooks/01_klasifikasi.ipynb) dan [kerangka eksperimen regresi](notebooks/02_regresi.ipynb) |
-| [src/](src/) | Kode algoritma, perhitungan biaya klasifikasi, dan [antarmuka preprocessing](src/preprocessing.py) |
+| [src/](src/) | Kode algoritma, perhitungan biaya klasifikasi, dan [paket preprocessing](src/preprocessing/) (`common.py`, `classification.py`, `regression.py`) |
 | [data/](data/) | Lokasi dataset Kaggle setelah diekstrak |
-| [output/](output/) | Metrik, grafik, dan model tersimpan dari eksperimen |
+| [output/](output/) | Metrik, grafik EDA & evaluasi, serta model/preprocessor tersimpan dari eksperimen |
 | [docs/](docs/) | Lokasi laporan akhir dalam format PDF |
 
 ## Pembagian tugas
