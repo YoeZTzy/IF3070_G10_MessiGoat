@@ -25,12 +25,20 @@ FEATURE_GROUPS = (
     ("jumlah_hyperlink", "indeks_google", "jumlah_www", "peringkat_halaman",
      "panjang_url", "lalu_lintas_web", "usia_domain", "domain_di_judul"),
 )
+DEFAULT_GROUP_SCALES = (2.0,) * len(FEATURE_GROUPS)
 
 
 class LogisticBasisPreprocessor:
     """Fit seluruh statistik dan pusat RBF hanya pada fitur baris latih."""
 
-    def __init__(self, random_state=42):
+    def __init__(self, random_state=42, *, n_centers=256, group_scales=DEFAULT_GROUP_SCALES):
+        if not isinstance(n_centers, (int, np.integer)) or n_centers < 1:
+            raise ValueError("n_centers harus berupa bilangan bulat positif.")
+        scales = np.asarray(group_scales, dtype=float)
+        if scales.shape != (len(FEATURE_GROUPS),) or not np.isfinite(scales).all() or (scales <= 0).any():
+            raise ValueError("Berikan satu skala positif berhingga untuk setiap kelompok fitur.")
+        self.n_centers = n_centers
+        self.group_scales = tuple(scales.tolist())
         self.random_state = random_state
         self.pipeline = ClassificationPreprocessor(mode="linear", random_state=random_state)
 
@@ -63,7 +71,9 @@ class LogisticBasisPreprocessor:
         self.indicator_scale_ = np.maximum(indicators.std(axis=0), 0.18)
         self.rank_mean_ = ranks.mean(axis=0)
         self.rank_scale_ = np.maximum(ranks.std(axis=0), 0.18)
-        chosen = np.random.default_rng(self.random_state).permutation(len(frame))[:256]
+        # Model joblib sebelum eksperimen radial memakai 256 pusat dan skala 2.
+        n_centers = getattr(self, "n_centers", 256)
+        chosen = np.random.default_rng(self.random_state).permutation(len(frame))[:n_centers]
         self.centers_ = (ranks[chosen] - self.rank_mean_) / self.rank_scale_
         return self
 
@@ -75,11 +85,12 @@ class LogisticBasisPreprocessor:
             (indicators - self.indicator_mean_) / self.indicator_scale_,
             np.clip(matrix, -4.0, 4.0).astype(np.float32),
         ]
-        for group in self.groups_:
+        scales = getattr(self, "group_scales", DEFAULT_GROUP_SCALES)
+        for group, scale in zip(self.groups_, scales):
             if group:
                 values = np.ascontiguousarray(ranks[:, group])
                 centers = np.ascontiguousarray(self.centers_[:, group])
                 dist_sq = ((values * values).sum(axis=1)[:, None]
                            + (centers * centers).sum(axis=1) - 2 * values @ centers.T)
-                blocks.append(2 * np.exp(-2 * np.maximum(dist_sq, 0) / len(group)))
+                blocks.append(2 * np.exp(-scale * np.maximum(dist_sq, 0) / len(group)))
         return np.ascontiguousarray(np.column_stack(blocks), dtype=np.float32)

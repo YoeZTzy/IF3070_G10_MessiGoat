@@ -45,6 +45,10 @@ Untuk evaluasi 60/20/20 saja, jalankan `python -m src.logistic_experiment`. Eksp
 
 Pada **Settings** di notebook klasifikasi, `BUAT_SUBMISSION = True` dan `SUBMISSION_LOGISTIC = "fitur_nonlinear"` melatih ulang satu model scratch pada seluruh data latih dan menghasilkan `output/kaggle/submission_logistic_l2_basis.csv`. Probabilitas phishing mengikuti urutan ID pada `sample_submission.csv`. Pilihan `awal` mereproduksi pipeline sebelumnya di `output/kaggle/klasifikasi.csv`.
 
+Untuk menguji jumlah pusat dan skala jarak fitur radial, jalankan `python -m src.logistic_radial --submission`. Eksperimen membandingkan 12 konfigurasi pada split tuning, memeriksa dua nilai L2 tambahan untuk konfigurasi terpilih, dan mengulang seleksi di dalam lima fold. Perbandingan dengan konfigurasi submission awal tersimpan di `output/klasifikasi/logistic_basis/radial/`. Notebook menghasilkan kandidat yang sama jika `BUAT_SUBMISSION = True` dan `SUBMISSION_LOGISTIC = "radial"`. CSV kandidat tersimpan di `output/kaggle/radial/submission_logistic_l2_radial.csv`.
+
+Untuk membandingkan SGD dan L-BFGS NumPy secara lokal, jalankan `python -m src.logistic_experiment --compare-solvers` atau aktifkan `UJI_OPTIMIZER = True` di notebook. Eksperimen membaca `train.csv` klasifikasi, memakai fitur kuantil dan radial serta λ = 0,018 untuk kedua optimizer, dan membandingkan hasilnya dengan L-BFGS scikit-learn. Metrik holdout, lima fold, dan interval bootstrap tersedia di `output/klasifikasi/logistic_basis/lbfgs/`. [Liu dan Nocedal, 1989](https://users.iems.northwestern.edu/~nocedal/Abstracts/limited-memory.html)
+
 ## Antarmuka Pipeline (`src/preprocessing/`)
 
 Seluruh algoritma memakai fungsi yang sama agar split dan urutan `val_ids` identik:
