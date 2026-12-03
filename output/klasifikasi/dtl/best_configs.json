@@ -1,0 +1,100 @@
+{
+  "pure_c45": {
+    "cv_5fold": {
+      "avg_leaves": 161.2,
+      "avg_nodes": 321.4,
+      "avg_time": 1.1517463999800384,
+      "mean_auc": 0.9751014431020266,
+      "n_features": 92,
+      "oof_auc": 0.9749465892407023,
+      "std_auc": 0.002460448072505965
+    },
+    "fe_kwargs": {
+      "add_domain_features": false,
+      "add_interactions": false,
+      "add_log_transforms": false,
+      "add_missing_flags": true,
+      "add_rank_features": false,
+      "convert_sentinels": true,
+      "n_pca_components": 0
+    },
+    "model_kwargs": {
+      "ccp_alpha": 0.0,
+      "criterion": "entropy",
+      "laplace_m": 0.0,
+      "max_depth": null,
+      "min_samples_leaf": 10,
+      "shrinkage_lambda": 40.0
+    },
+    "team_split": {
+      "depth": 15,
+      "f1": 0.9239332096474954,
+      "leaves": 131,
+      "nodes": 261,
+      "precision": 0.9210850801479655,
+      "recall": 0.9267990074441688,
+      "time_s": 1.2664363000076264,
+      "tune_auc": 0.975022349365278,
+      "val_auc": 0.9706557825072906
+    }
+  },
+  "single_tree_lmt": {
+    "cv_5fold": {
+      "avg_leaves": 17.6,
+      "avg_nodes": 34.2,
+      "avg_time": 64.68359595993533,
+      "mean_auc": 0.9901495288676319,
+      "n_features": 4110,
+      "n_split_features": 110,
+      "oof_auc": 0.9901925771697029,
+      "std_auc": 0.0007821756357516198
+    },
+    "fe_kwargs": {
+      "add_domain_features": true,
+      "add_interactions": false,
+      "add_log_transforms": false,
+      "add_missing_flags": true,
+      "add_pairwise_top_k": 0,
+      "add_rank_features": false,
+      "add_spline_basis": false,
+      "convert_sentinels": true,
+      "n_pca_components": 0,
+      "n_rbf_landmarks": 1000,
+      "nca_base_scaling": "standard",
+      "random_state": 42,
+      "rbf_gammas": [
+        0.5,
+        1.5,
+        4.0,
+        10.0
+      ],
+      "rbf_metric": "l1",
+      "rbf_weight_mode": "nca",
+      "use_kernel_only_leaf": true,
+      "use_rank_gauss": false
+    },
+    "model_kwargs": {
+      "ccp_alpha": 0.0,
+      "criterion": "gain_ratio",
+      "leaf_max_iter": 15,
+      "leaf_model": "logistic",
+      "leaf_reg": 4000.0,
+      "leaf_use_dual": true,
+      "max_depth": 6,
+      "min_samples_leaf": 120,
+      "root_reg": 60.0
+    },
+    "team_split": {
+      "depth": 6,
+      "f1": 0.95350278983261,
+      "leaves": 17,
+      "nodes": 33,
+      "precision": 0.952912019826518,
+      "recall": 0.9540942928039702,
+      "time_s": 45.81389520014636,
+      "tune_auc": 0.9909405390278221,
+      "val_auc": 0.9885759805215576
+    },
+    "use_base_splits": true
+  }
+}
