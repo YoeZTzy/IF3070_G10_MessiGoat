@@ -1,5 +1,5 @@
 konfigurasi_pipeline,jumlah_fitur,rmse_tuning_ols,rmse_tuning_ridge1,r2_tuning_ridge1
 1. Baseline (imputasi + OHE + scaler),71,1.7132,1.7132,0.9413
-2. + log1p + fitur domain (tanpa interaksi posisi),96,1.195,1.1947,0.9714
-"3. Full pipeline (+ interaksi posisi terpusat, default)",213,0.8125,0.8129,0.9868
-4. Full pipeline + PCA (95% varians),90,1.4189,1.4189,0.9597
+2. + log1p + fitur domain (tanpa interaksi posisi),173,0.2403,0.2402,0.9988
+"3. Full pipeline (+ interaksi posisi terpusat, default)",1004,0.2882,0.2534,0.9987
+4. Full pipeline + PCA (95% varians),254,0.3378,0.3378,0.9977
