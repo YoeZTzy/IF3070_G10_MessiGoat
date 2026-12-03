@@ -35,17 +35,19 @@ python3.13 -m venv .venv
 
 ### Menguji KNN klasifikasi
 
-Dari lingkungan virtual aktif, jalankan eksperimen pada dataset kompetisi.
+Implementasi utama KNN di `src/knn.py` adalah `HardNCALocalScaleKNN` (berbasis `numpy` + stdlib) yang menggabungkan transformasi kuantil empiris, pembelajaran bobot jarak L1 melalui *Hard-Neighbor NCA*, reduksi *hubness* *Local Scaling*, serta *voting* kernel eksponensial terkalibrasi (dengan serialisasi `.npz` aman `allow_pickle=False`). Untuk menjalankan uji unit KNN:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Untuk eksperimen pembanding KNN berbobot awal (`KNNScratch`), jalankan:
 
 ```bash
 python -m src.knn_experiment --audit --submission
 ```
 
-Opsi `--audit` menguji konfigurasi terpilih di lima fold dalam porsi latih. Opsi `--submission` melatih ulang model pada seluruh `train.csv`, menyimpan model bersama preprocessing, dan membuat `output/kaggle/knn/submission_knn.csv`. Tanpa opsi, perintah hanya menjalankan tuning dan evaluasi lokal.
-
-KNN memakai pipeline klasifikasi tim dan split stratifikasi 60/20/20 dengan seed 42. Kandidat mencakup jarak Euclidean, Manhattan, dan Manhattan dengan bobot per fitur yang dipelajari menggunakan label latih. Pemilihan skala, jumlah tetangga, dan voting menggunakan ROC AUC tuning. Metrik holdout, probabilitas per ID, bobot fitur, serta biaya `2 × FN + FP` tersimpan di `output/klasifikasi/knn/`.
-
-Di notebook klasifikasi, bagian **K-Nearest Neighbors** menjalankan evaluasi yang sama. Untuk menghasilkan CSV melalui **Run All**, atur `BUAT_SUBMISSION = True` dan `MODEL_SUBMISSION = "knn"` di **Settings**.
+Di notebook klasifikasi (`notebooks/01_klasifikasi.ipynb`), bagian **K-Nearest Neighbors** melatih `HardNCALocalScaleKNN` pada split resmi tim 60/20/20 (`SEED = 42`), membandingkannya terhadap `KNeighborsClassifier` dari `scikit-learn`, memverifikasi `save`/`load`, dan menyimpan metrik, grafik ROC, bobot fitur, serta biaya `2 × FN + FP` di `output/klasifikasi/knn/`. Untuk menghasilkan submisi Kaggle melalui **Run All**, atur `BUAT_SUBMISSION = True` dan `MODEL_SUBMISSION = "knn"` di **Settings**.
 
 ## Antarmuka Pipeline (`src/preprocessing/`)
 
