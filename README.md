@@ -35,17 +35,17 @@ python3.13 -m venv .venv
 
 ### Menguji KNN klasifikasi
 
-Dari lingkungan virtual aktif, jalankan eksperimen pada dataset kompetisi.
+Model KNN utama adalah **Kernel KNN** (`src/kernel_knn.py`): representasi rank kuantil ditambah fitur Weight of Evidence, jarak L1 berbobot NCA diagonal, dan voting kernel Laplace (Nadaraya–Watson) dengan bandwidth dari data latih. Bagian **K-Nearest Neighbors** di notebook klasifikasi melatihnya pada split 60/20/20 (seed 42), memilih `k` dan `gamma` berdasarkan ROC AUC tuning, membandingkannya dengan `KNeighborsClassifier`, lalu memverifikasi `save`/`load`. Hasilnya (metrik, probabilitas validasi per ID, bobot fitur, kurva ROC, dan biaya `2 × FN + FP`) tersimpan di `output/klasifikasi/knn/`. Untuk menghasilkan `output/kaggle/knn/submission_knn.csv` melalui **Run All**, atur `BUAT_SUBMISSION = True` dan `MODEL_SUBMISSION = "knn"` di **Settings**.
+
+Eksperimen KNN berbobot versi awal (`src/knn.py`) masih dapat dijalankan dari lingkungan virtual aktif.
 
 ```bash
 python -m src.knn_experiment --audit --submission
 ```
 
-Opsi `--audit` menguji konfigurasi terpilih di lima fold dalam porsi latih. Opsi `--submission` melatih ulang model pada seluruh `train.csv`, menyimpan model bersama preprocessing, dan membuat `output/kaggle/knn/submission_knn.csv`. Tanpa opsi, perintah hanya menjalankan tuning dan evaluasi lokal.
+Kandidatnya mencakup jarak Euclidean, Manhattan, dan Manhattan dengan bobot per fitur yang dipelajari dari label latih. Opsi `--audit` menguji konfigurasi terpilih di lima fold dalam porsi latih, sedangkan `--submission` melatih ulang model pada seluruh `train.csv`. Hasilnya tersimpan di `output/klasifikasi/knn_weighted/` dan `output/kaggle/knn_weighted/`.
 
-KNN memakai pipeline klasifikasi tim dan split stratifikasi 60/20/20 dengan seed 42. Kandidat mencakup jarak Euclidean, Manhattan, dan Manhattan dengan bobot per fitur yang dipelajari menggunakan label latih. Pemilihan skala, jumlah tetangga, dan voting menggunakan ROC AUC tuning. Metrik holdout, probabilitas per ID, bobot fitur, serta biaya `2 × FN + FP` tersimpan di `output/klasifikasi/knn/`.
-
-Di notebook klasifikasi, bagian **K-Nearest Neighbors** menjalankan evaluasi yang sama. Untuk menghasilkan CSV melalui **Run All**, atur `BUAT_SUBMISSION = True` dan `MODEL_SUBMISSION = "knn"` di **Settings**.
+Uji unit kedua implementasi KNN: `python -m unittest tests.test_knn tests.test_kernel_knn`.
 
 ## Antarmuka Pipeline (`src/preprocessing/`)
 

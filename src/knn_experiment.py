@@ -21,7 +21,7 @@ from .preprocessing import ClassificationPreprocessor, get_train_tune_val_split,
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "klasifikasi"
-RESULTS = ROOT / "output" / "klasifikasi" / "knn"
+RESULTS = ROOT / "output" / "klasifikasi" / "knn_weighted"
 K_VALUES = (5, 21, 41, 81, 151)
 VOTES = (("uniform", 1.0), ("inverse", 1.0), ("gaussian", 0.25), ("gaussian", 0.4))
 BASELINE = KNNConfig(metric="euclidean", k=5, voting="uniform", bandwidth=1.0)
@@ -121,7 +121,7 @@ def evaluate(data_dir=DATA, output=RESULTS, *, audit=False, verbose=False):
     return config, scores
 
 
-def create_submission(config, data_dir=DATA, output=ROOT / "output" / "kaggle" / "knn"):
+def create_submission(config, data_dir=DATA, output=ROOT / "output" / "kaggle" / "knn_weighted"):
     data_dir, output = Path(data_dir), Path(output)
     train, test, sample = [load_csv_with_str_id(data_dir / name)
                            for name in ("train.csv", "test.csv", "sample_submission.csv")]
