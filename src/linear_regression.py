@@ -133,6 +133,79 @@ class LinearRegressionScratch:
         self.loss_history_ = [self.compute_cost(X, y, self.weights_, self.bias_)]
         return self
 
+    def fit_coordinate_descent(self, X, y, tol=1e-6):
+        # Cyclic Coordinate Descent (soft-thresholding, covariance/Gram updates, active set).
+        # Ref: Friedman, Hastie, & Tibshirani (2010), JSS 33(1), 1-22 (doi:10.18637/jss.v033.i01);
+        #      Tibshirani (1996), JRSS-B 58(1), 267-288.
+        X = self._validate_features(X)
+        y = self._validate_target(y, len(X))
+
+        n_samples, n_features = X.shape
+        x_mean = X.mean(axis=0)
+        y_mean = float(y.mean())
+        Xc = X - x_mean
+        yc = y - y_mean
+
+        # Precompute matriks Gram terpusat agar update koordinat O(p) per fitur (bias tidak diregularisasi).
+        gram = (Xc.T @ Xc) / n_samples
+        corr = (Xc.T @ yc) / n_samples
+        diag = np.diag(gram).copy()
+
+        weights = np.zeros(n_features, dtype=float)
+        resid_corr = corr.copy()
+        active = np.arange(n_features)
+        alpha = self.reg_strength
+        reg = self.regularization
+        loss_history = []
+
+        for step in range(self.epochs):
+            max_diff = 0.0
+            full_sweep = (step % 10 == 0)
+            idx_set = np.arange(n_features) if full_sweep else active
+
+            for j in idx_set:
+                dj = diag[j]
+                if dj <= 1e-12:
+                    continue
+                wj_old = weights[j]
+                rho = resid_corr[j] + dj * wj_old
+                if reg == "l1" and alpha > 0.0:
+                    if rho > alpha:
+                        wj_new = (rho - alpha) / dj
+                    elif rho < -alpha:
+                        wj_new = (rho + alpha) / dj
+                    else:
+                        wj_new = 0.0
+                elif reg == "l2" and alpha > 0.0:
+                    wj_new = rho / (dj + alpha)
+                else:
+                    wj_new = rho / dj
+
+                diff = wj_new - wj_old
+                if diff != 0.0:
+                    weights[j] = wj_new
+                    resid_corr -= gram[:, j] * diff
+                    ad = abs(diff)
+                    if ad > max_diff:
+                        max_diff = ad
+
+            if full_sweep:
+                active = np.flatnonzero(weights)
+                bias_now = y_mean - float(x_mean @ weights)
+                loss_history.append(self.compute_cost(X, y, weights, bias_now))
+
+            if max_diff < tol:
+                if full_sweep:
+                    break
+                active = np.arange(n_features)
+
+        self.weights_ = weights
+        self.bias_ = float(y_mean - float(x_mean @ weights))
+        if not loss_history:
+            loss_history.append(self.compute_cost(X, y, self.weights_, self.bias_))
+        self.loss_history_ = loss_history
+        return self
+
     def predict(self, X):
         if self.weights_ is None:
             raise RuntimeError("Jalankan fit() atau load() sebelum memprediksi.")

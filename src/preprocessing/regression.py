@@ -1,5 +1,6 @@
 # Pipeline preprocessing regresi rating pemain sepak bola.
 # Seluruh statistik imputasi, OHE, centering interaksi, EM Bayes diskrit valuasi, scaler, dan PCA di-fit hanya di train.
+# Ref Student-t IRLS & EM: Lange, Little, & Taylor (1989), JASA 84(408), 881-896.
 
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.special import logsumexp
+from scipy.special import logsumexp, ndtr
 from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.preprocessing import OneHotEncoder, PolynomialFeatures, SplineTransformer, StandardScaler
@@ -183,10 +184,79 @@ FIFA_POSITION_OFFSETS: dict[str, float] = {
     "Penyerang Sayap": 0.0,
     "Penyerang Tengah": 0.0,
 }
+FIFA_SIG_JIT: dict[str, float] = {
+    cname: float(
+        np.sqrt(
+            (2.0 / 3.0)
+            * (
+                (0.21**2 * 4 + 0.11**2 + 0.025**2 + (0.025 / 0.75) ** 2)
+                if cname == "Kiper"
+                else sum(v**2 for v in wdict.values())
+            )
+        )
+    )
+    for cname, wdict in FIFA_POSITION_WEIGHTS.items()
+}
+_V11_AGE_BINS = ((0, 20), (20, 23), (23, 26), (26, 29), (29, 31), (31, 33), (33, 36), (36, 99))
 
 
-def _student_t_ll(err: np.ndarray, sigma: np.ndarray | float, df_t: float = 4.5) -> np.ndarray:
+def _student_t_ll(err: np.ndarray, sigma: np.ndarray | float, df_t: float = 3.8) -> np.ndarray:
     return -0.5 * (df_t + 1.0) * np.log1p((err / sigma) ** 2 / df_t)
+
+
+def _robust_mad_sigma(vals: np.ndarray, lo: float, hi: float = 0.22) -> float:
+    if len(vals) < 15:
+        return 0.08
+    mad = float(np.median(np.abs(vals - np.median(vals))))
+    return float(np.clip(1.4826 * mad, lo, hi))
+
+
+def _boxcar_gauss_ll(
+    s_obs: np.ndarray,
+    k_cand: np.ndarray,
+    sig_jit: np.ndarray,
+    rep: np.ndarray,
+    na_gk: np.ndarray,
+    sk_scale: float = 1.10,
+) -> np.ndarray:
+    sig = np.where(na_gk[:, None], np.maximum(sig_jit * sk_scale, 0.85), sig_jit * sk_scale)
+    p0 = np.maximum(ndtr((k_cand + 0.5 - s_obs) / sig) - ndtr((k_cand - 0.5 - s_obs) / sig), 1e-12)
+    p1 = np.maximum(ndtr((k_cand - 0.5 - s_obs) / sig) - ndtr((k_cand - 1.5 - s_obs) / sig), 1e-12)
+    p2 = np.maximum(ndtr((k_cand - 1.5 - s_obs) / sig) - ndtr((k_cand - 2.5 - s_obs) / sig), 1e-12)
+    w1 = np.where((rep[:, None] >= 2) & (s_obs >= 79.0), np.where(s_obs >= 83.5, 0.45, 0.20), 0.0)
+    w2 = np.where((rep[:, None] >= 3) & (s_obs >= 82.5), 0.18, 0.0)
+    w0 = np.maximum(1.0 - w1 - w2, 0.35)
+    return np.log(np.maximum(w0 * p0 + w1 * p1 + w2 * p2, 1e-12))
+
+
+def _fit_gap_prior_table(usia: np.ndarray, pot: np.ndarray, is_gk: np.ndarray, r_est: np.ndarray) -> np.ndarray:
+    # Tabel log P(g = pot_true - k | is_gk, usia) bentuk (2, 25, 28) untuk usia 16..40 dan gap 0..27.
+    u_int = np.clip(np.round(usia), 16, 40).astype(int)
+    g_raw = np.round(pot - r_est).astype(int)
+    tab = np.zeros((2, 25, 28), dtype=float)
+    for gk_flag in (0, 1):
+        m_gk = is_gk.astype(int) == gk_flag
+        for u in range(16, 41):
+            w_u = np.exp(-0.5 * ((u_int - u) / (1.2 if gk_flag else 0.7)) ** 2) * m_gk
+            if w_u.sum() < 10.0:
+                w_u = np.exp(-0.5 * ((u_int - u) / 2.5) ** 2) * m_gk
+            p_m1 = float(w_u[g_raw == -1].sum() / max(float(w_u.sum()), 1e-9))
+            p_g0 = float(np.clip(p_m1 / 0.31, 0.0, 0.995))
+            if u <= 24:
+                probs = np.full(28, 1.0 / 27.0, dtype=float)
+                probs[0] = 0.002 if u <= 23 else 0.008
+                probs[1:] = (1.0 - probs[0]) / 27.0
+            else:
+                cnts = np.zeros(28, dtype=float)
+                cnts[0] = p_g0 * float(w_u.sum()) + 0.5
+                for g in range(1, 28):
+                    cnts[g] = float(w_u[g_raw == g].sum()) + 0.25
+                cnts[1] = max(0.25, cnts[1] - 0.31 * p_g0 * float(w_u.sum()))
+                if u >= 30 and gk_flag == 0:
+                    cnts[0] = max(cnts[0], 0.97 * float(cnts.sum()))
+                probs = cnts / float(cnts.sum())
+            tab[gk_flag, u - 16] = np.log(np.maximum(probs, 1e-6))
+    return tab
 
 
 def _build_fwd_v_matrix(
@@ -198,6 +268,7 @@ def _build_fwd_v_matrix(
 ) -> np.ndarray:
     pg = np.where(us >= st["age_mat"], 0.0, np.maximum(0.0, pv - rv))
     uc = np.clip(us, 16, 38).astype(int).reshape(-1, 1)
+    gc_i = np.clip(np.round(pg), 0, 16).astype(int).reshape(-1, 1)
     br = st["sp_r"].transform(rv[:, None])
     br2 = st["sp_r2"].transform(rv[:, None])
     bg = st["sp_g"].transform(pg[:, None])
@@ -206,6 +277,7 @@ def _build_fwd_v_matrix(
     bg3 = st["sp_g3"].transform(pg[:, None])
     bu3 = st["sp_u3"].transform(us[:, None])
     aoh = st["aoh"].transform(uc)
+    goh = st["goh"].transform(gc_i)
     n = len(rv)
     t_ru = (br2[:, :, None] * bu[:, None, :]).reshape(n, -1)
     t_rg = (br2[:, :, None] * bg[:, None, :]).reshape(n, -1)
@@ -213,16 +285,25 @@ def _build_fwd_v_matrix(
     t3 = (br3[:, :, None, None] * bg3[:, None, :, None] * bu3[:, None, None, :]).reshape(n, -1)
     rc = np.clip((rv - 66.0) / 7.0, -3.0, 4.0)
     gc = np.clip(pg / 5.0, 0.0, 5.0)
-    cols = [br, bg, bu, aoh, t_ru, t_rg, t_gu, t3, aoh * rc[:, None], aoh * gc[:, None]]
+    # Indikator step function diskrit pada batas pot_gap = 6, 7, 8 (lonjakan valuasi FIFA usia 22..25).
+    c6 = (pg >= 5.5).astype(float)[:, None]
+    c7 = (pg >= 6.5).astype(float)[:, None]
+    c8 = (pg >= 7.5).astype(float)[:, None]
+    cols = [
+        br, bg, bu, aoh, goh,
+        t_ru, t_rg, t_gu, t3,
+        aoh * rc[:, None], aoh * gc[:, None], goh * rc[:, None],
+        c6 * aoh, c7 * aoh, c8 * aoh,
+        c6 * br2, c7 * br2, c8 * br2,
+    ]
     if st["use_roh"]:
         cols.append(st["roh_i"].transform(np.clip(np.round(rv), 47, 91).astype(int).reshape(-1, 1)))
-    if not st["gk_mode"]:
-        cols += [
-            pm,
-            (pm[:, :, None] * br2[:, None, :]).reshape(n, -1),
-            (pm[:, :, None] * bu[:, None, :]).reshape(n, -1),
-            (pm[:, :, None] * bg[:, None, :]).reshape(n, -1),
-        ]
+    cols += [
+        pm,
+        (pm[:, :, None] * br2[:, None, :]).reshape(n, -1),
+        (pm[:, :, None] * bu[:, None, :]).reshape(n, -1),
+        (pm[:, :, None] * bg[:, None, :]).reshape(n, -1),
+    ]
     return np.hstack(cols)
 
 
@@ -235,38 +316,118 @@ def _fit_fwd_v_state(
     mask: np.ndarray,
     *,
     sample_weight: np.ndarray | None = None,
-    gk_mode: bool = False,
     use_roh: bool = False,
+    delta: float = 0.035,
+    n_iter: int = 4,
+    alpha: float = 15.0,
 ) -> dict[str, Any]:
-    age_mat = 31.0 if gk_mode else 29.0
+    age_mat = 29.0
     pgap = np.where(usia >= age_mat, 0.0, np.maximum(0.0, pot_vec - r_vec))
     u_clip = np.clip(usia, 16, 38).astype(int).reshape(-1, 1)
+    g_clip = np.clip(np.round(pgap), 0, 16).astype(int).reshape(-1, 1)
     r_clip = np.clip(np.round(r_vec), 47, 91).astype(int).reshape(-1, 1)
     st: dict[str, Any] = {
-        "gk_mode": gk_mode,
         "age_mat": age_mat,
         "use_roh": use_roh,
-        "sp_r": SplineTransformer(n_knots=25 if not gk_mode else 10, degree=3, extrapolation="linear", include_bias=False).fit(r_vec[mask, None]),
-        "sp_r2": SplineTransformer(n_knots=8 if not gk_mode else 5, degree=2, extrapolation="constant", include_bias=False).fit(r_vec[mask, None]),
-        "sp_g": SplineTransformer(n_knots=7 if not gk_mode else 4, degree=2, extrapolation="constant", include_bias=False).fit(pgap[mask, None]),
-        "sp_u": SplineTransformer(n_knots=9 if not gk_mode else 5, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask, None]),
-        "sp_r3": SplineTransformer(n_knots=5 if not gk_mode else 3, degree=2, extrapolation="constant", include_bias=False).fit(r_vec[mask, None]),
-        "sp_g3": SplineTransformer(n_knots=4 if not gk_mode else 3, degree=2, extrapolation="constant", include_bias=False).fit(pgap[mask, None]),
-        "sp_u3": SplineTransformer(n_knots=5 if not gk_mode else 3, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask, None]),
+        "sp_r": SplineTransformer(n_knots=25, degree=3, extrapolation="linear", include_bias=False).fit(r_vec[mask, None]),
+        "sp_r2": SplineTransformer(n_knots=8, degree=2, extrapolation="constant", include_bias=False).fit(r_vec[mask, None]),
+        "sp_g": SplineTransformer(n_knots=7, degree=2, extrapolation="constant", include_bias=False).fit(pgap[mask, None]),
+        "sp_u": SplineTransformer(n_knots=9, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask, None]),
+        "sp_r3": SplineTransformer(n_knots=5, degree=2, extrapolation="constant", include_bias=False).fit(r_vec[mask, None]),
+        "sp_g3": SplineTransformer(n_knots=4, degree=2, extrapolation="constant", include_bias=False).fit(pgap[mask, None]),
+        "sp_u3": SplineTransformer(n_knots=5, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask, None]),
         "aoh": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(u_clip[mask]),
+        "goh": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(g_clip[mask]),
         "roh_i": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(r_clip[mask]),
     }
     X_m = _build_fwd_v_matrix(st, r_vec[mask], pot_vec[mask], usia[mask], pos_mat[mask])
     st["sc"] = StandardScaler().fit(X_m)
-    alpha = 20.0 if not gk_mode else 25.0
-    sw = sample_weight[mask] if sample_weight is not None else None
-    st["mdl"] = Ridge(alpha=alpha).fit(st["sc"].transform(X_m), y_log[mask], sample_weight=sw)
+    Xs = st["sc"].transform(X_m)
+    y_m = y_log[mask]
+    base_w = sample_weight[mask] if sample_weight is not None else np.ones(len(y_m), dtype=float)
+    sw = base_w.copy()
+    mdl = Ridge(alpha=alpha)
+    for _ in range(n_iter):
+        mdl = Ridge(alpha=alpha).fit(Xs, y_m, sample_weight=sw)
+        sw = base_w / (1.0 + ((y_m - mdl.predict(Xs)) / delta) ** 2)
+    st["mdl"] = mdl
     return st
 
 
 def _predict_fwd_v(st: dict[str, Any], rv: np.ndarray, pv: np.ndarray, us: np.ndarray, pm: np.ndarray) -> np.ndarray:
     X = _build_fwd_v_matrix(st, rv, pv, us, pm)
     return st["mdl"].predict(st["sc"].transform(X))
+
+
+def _build_gk_delta_matrix(st: dict[str, Any], rv: np.ndarray, pv: np.ndarray, us: np.ndarray) -> np.ndarray:
+    pgg = np.where(us >= 32.0, 0.0, np.maximum(0.0, pv - rv))
+    br = st["sp_r"].transform(rv[:, None])
+    bu = st["sp_u"].transform(us[:, None])
+    bg = st["sp_g"].transform(pgg[:, None])
+    ao = st["aoh"].transform(np.clip(us, 16, 40).astype(int).reshape(-1, 1))
+    c7 = (pgg >= 6.5).astype(float)[:, None]
+    c8 = (pgg >= 7.5).astype(float)[:, None]
+    n = len(rv)
+    return np.hstack([
+        br, bu, bg, ao, c7, c8,
+        (br[:, :, None] * bu[:, None, :]).reshape(n, -1),
+        (bg[:, :, None] * bu[:, None, :]).reshape(n, -1),
+    ])
+
+
+def _fit_gk_delta_state(
+    st_out: dict[str, Any],
+    gk_idx: int,
+    n_pos: int,
+    r_vec: np.ndarray,
+    pot_vec: np.ndarray,
+    usia: np.ndarray,
+    y_log: np.ndarray,
+    mask_gk: np.ndarray,
+    *,
+    sample_weight: np.ndarray | None = None,
+    delta: float = 0.045,
+    n_iter: int = 4,
+) -> dict[str, Any]:
+    avg_pm = np.full((int(mask_gk.sum()), n_pos), 1.0 / max(n_pos - 1, 1), dtype=float)
+    avg_pm[:, gk_idx] = 0.0
+    base_v = _predict_fwd_v(st_out, r_vec[mask_gk], pot_vec[mask_gk], usia[mask_gk], avg_pm)
+    y_res = y_log[mask_gk] - base_v
+    pg = np.where(usia[mask_gk] >= 32.0, 0.0, np.maximum(0.0, pot_vec[mask_gk] - r_vec[mask_gk]))
+    uc = np.clip(usia[mask_gk], 16, 40).astype(int).reshape(-1, 1)
+    st: dict[str, Any] = {
+        "gk_idx": gk_idx,
+        "n_pos": n_pos,
+        "sp_r": SplineTransformer(n_knots=6, degree=2, extrapolation="linear", include_bias=False).fit(r_vec[mask_gk, None]),
+        "sp_u": SplineTransformer(n_knots=7, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask_gk, None]),
+        "sp_g": SplineTransformer(n_knots=5, degree=2, extrapolation="constant", include_bias=False).fit(pg[:, None]),
+        "aoh": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(uc),
+    }
+    X_m = _build_gk_delta_matrix(st, r_vec[mask_gk], pot_vec[mask_gk], usia[mask_gk])
+    st["sc"] = StandardScaler().fit(X_m)
+    Xs = st["sc"].transform(X_m)
+    base_w = sample_weight[mask_gk] if sample_weight is not None else np.ones(len(y_res), dtype=float)
+    sw = base_w.copy()
+    mdl = Ridge(alpha=20.0)
+    for _ in range(n_iter):
+        mdl = Ridge(alpha=20.0).fit(Xs, y_res, sample_weight=sw)
+        sw = base_w / (1.0 + ((y_res - mdl.predict(Xs)) / delta) ** 2)
+    st["mdl"] = mdl
+    return st
+
+
+def _predict_gk_delta(
+    st_out: dict[str, Any],
+    st_gk: dict[str, Any],
+    rv: np.ndarray,
+    pv: np.ndarray,
+    us: np.ndarray,
+) -> np.ndarray:
+    avg_pm = np.full((len(rv), st_gk["n_pos"]), 1.0 / max(st_gk["n_pos"] - 1, 1), dtype=float)
+    avg_pm[:, st_gk["gk_idx"]] = 0.0
+    base_v = _predict_fwd_v(st_out, rv, pv, us, avg_pm)
+    X = _build_gk_delta_matrix(st_gk, rv, pv, us)
+    return base_v + st_gk["mdl"].predict(st_gk["sc"].transform(X))
 
 
 def _build_kv_matrix(
@@ -280,21 +441,32 @@ def _build_kv_matrix(
     lgg: np.ndarray,
     hgg: np.ndarray,
     gk: np.ndarray,
+    ekv: np.ndarray,
+    st_g: dict[str, Any],
 ) -> np.ndarray:
     g_use = np.where(hgg, lgg, st["g_med"])
+    g_pred = _predict_fwd_g(st_g, rv, us, pm, lg, rp)
+    g_res = np.where(hgg, lgg - g_pred, 0.0)
     pg = np.maximum(0.0, pv - rv)
     bu = st["sp_u"].transform(us[:, None])
     bg = st["sp_g"].transform(g_use[:, None])
+    bgr = st["sp_gr"].transform(g_res[:, None])
     br = st["sp_r"].transform(rv[:, None])
+    bpg = st["sp_pg"].transform(pg[:, None])
     loh = st["loh"].transform(lg.astype(int)[:, None])
     roh = st["roh"].transform(rp.astype(int)[:, None])
     n = len(rv)
     return np.hstack([
-        bu, bg, br, loh, roh, pm, gk[:, None].astype(float), pg[:, None],
+        bu, bg, bgr, br, bpg, loh, roh, pm, gk[:, None].astype(float), ekv,
         (loh[:, :, None] * bg[:, None, :]).reshape(n, -1),
+        (loh[:, :, None] * bgr[:, None, :]).reshape(n, -1),
         (loh[:, :, None] * bu[:, None, :]).reshape(n, -1),
-        (bu[:, :, None] * bg[:, None, :]).reshape(n, -1),
         (loh[:, :, None] * br[:, None, :]).reshape(n, -1),
+        (loh[:, :, None] * bpg[:, None, :]).reshape(n, -1),
+        (loh[:, :, None] * pm[:, None, :]).reshape(n, -1),
+        (bu[:, :, None] * bg[:, None, :]).reshape(n, -1),
+        (bu[:, :, None] * bgr[:, None, :]).reshape(n, -1),
+        (br[:, :, None] * bgr[:, None, :]).reshape(n, -1),
     ])
 
 
@@ -310,24 +482,38 @@ def _fit_kv_state(
     is_gk: np.ndarray,
     log_v: np.ndarray,
     log_k: np.ndarray,
+    extra_kv: np.ndarray,
+    st_g: dict[str, Any],
     mask: np.ndarray,
+    n_iter: int = 4,
 ) -> dict[str, Any]:
     y_kv = log_k[mask] - log_v[mask]
     g_med = float(np.median(log_g[mask & has_g])) if (mask & has_g).any() else 7.5
+    g_pred = _predict_fwd_g(st_g, r_vec[mask], usia[mask], pos_mat[mask], liga[mask], rep[mask])
+    g_res = np.where(has_g[mask], log_g[mask] - g_pred, 0.0)
+    pg = np.maximum(0.0, pot[mask] - r_vec[mask])
     st: dict[str, Any] = {
         "g_med": g_med,
         "sp_u": SplineTransformer(n_knots=6, degree=2, extrapolation="constant", include_bias=False).fit(usia[mask, None]),
         "sp_g": SplineTransformer(n_knots=6, degree=2, extrapolation="constant", include_bias=False).fit(np.where(has_g[mask], log_g[mask], g_med)[:, None]),
+        "sp_gr": SplineTransformer(n_knots=6, degree=2, extrapolation="constant", include_bias=False).fit(g_res[:, None]),
         "sp_r": SplineTransformer(n_knots=6, degree=2, extrapolation="constant", include_bias=False).fit(r_vec[mask, None]),
+        "sp_pg": SplineTransformer(n_knots=5, degree=2, extrapolation="constant", include_bias=False).fit(pg[:, None]),
         "loh": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(liga[mask].astype(int)[:, None]),
         "roh": OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(rep[mask].astype(int)[:, None]),
     }
     X_m = _build_kv_matrix(
         st, r_vec[mask], pot[mask], usia[mask], pos_mat[mask],
-        liga[mask], rep[mask], log_g[mask], has_g[mask], is_gk[mask],
+        liga[mask], rep[mask], log_g[mask], has_g[mask], is_gk[mask], extra_kv[mask], st_g,
     )
     st["sc"] = StandardScaler().fit(X_m)
-    st["mdl"] = Ridge(alpha=30.0).fit(st["sc"].transform(X_m), y_kv)
+    Xs = st["sc"].transform(X_m)
+    sw = np.ones(len(y_kv), dtype=float)
+    mdl = Ridge(alpha=40.0)
+    for _ in range(n_iter):
+        mdl = Ridge(alpha=40.0).fit(Xs, y_kv, sample_weight=sw)
+        sw = 1.0 / (1.0 + ((y_kv - mdl.predict(Xs)) / 0.08) ** 2)
+    st["mdl"] = mdl
     return st
 
 
@@ -342,8 +528,10 @@ def _predict_kv(
     lgg: np.ndarray,
     hgg: np.ndarray,
     gk: np.ndarray,
+    ekv: np.ndarray,
+    st_g: dict[str, Any],
 ) -> np.ndarray:
-    X = _build_kv_matrix(st, rv, pv, us, pm, lg, rp, lgg, hgg, gk)
+    X = _build_kv_matrix(st, rv, pv, us, pm, lg, rp, lgg, hgg, gk, ekv, st_g)
     return st["mdl"].predict(st["sc"].transform(X))
 
 
@@ -429,6 +617,7 @@ class RegressionPreprocessor:
         self.val_to_kl_imputer_: Ridge | None = None
         self.money_val_imputer_: Ridge | None = None
         self.money_kl_imputer_: Ridge | None = None
+        self.pos_imputer_poly_: PolynomialFeatures | None = None
         self.pos_imputer_scaler_: StandardScaler | None = None
         self.pos_imputer_clf_: LogisticRegression | None = None
         self.ohe_: OneHotEncoder | None = None
@@ -555,10 +744,12 @@ class RegressionPreprocessor:
         has_k: np.ndarray,
         log_g: np.ndarray,
         has_g: np.ndarray,
-        models: dict[str, Any],
-        pos_bias: np.ndarray,
+        extra_kv: np.ndarray,
+        state: dict[str, Any],
+        *,
+        do_unk: bool = True,
     ) -> dict[str, np.ndarray]:
-        # Posterior Bayes diskrit gabungan (rating integer k, posisi p) tanpa memakai target y.
+        # Posterior Bayes diskrit gabungan (k, dp, du) dan (k, posisi) tanpa memakai target y.
         n = len(active)
         deltas = np.arange(-4, 5, dtype=float)
         K = len(deltas)
@@ -566,159 +757,298 @@ class RegressionPreprocessor:
         gk_idx = classes.index("Kiper")
         out_pos_idxs = [ci for ci in range(C) if ci != gk_idx]
         gk_bool = is_gk == 1.0
+        gk_int = gk_bool.astype(int)
+        dp_vals = (-1, 0, 1)
+        du_vals = (-1, 0, 1)
+        dp_lp = np.log(np.array([0.31, 0.38, 0.31], dtype=float))
+        df_t = 3.8
 
-        def score_candidates(idx: np.ndarray, s_vec: np.ndarray, pm_mat: np.ndarray) -> tuple[np.ndarray, ...]:
-            m = len(idx)
-            s_adj = s_vec + (pm_mat @ pos_bias)
-            r0 = np.round(s_adj)
-            k_grid = np.clip(r0[:, None] + deltas[None, :], 47.0, 92.0)
-            gk_sub = gk_bool[idx]
-            sig_sk = np.where(na_gk_skill[idx], 0.85, np.where(gk_sub, 0.45, 0.41))[:, None]
-            ll_sk = -0.5 * ((s_adj[:, None] - k_grid) / sig_sk) ** 2
+        k_grid = np.clip(np.round(active)[:, None] + deltas[None, :], 47.0, 92.0)
 
-            u_sub = usia[idx][:, None]
-            p_sub = pot[idx][:, None]
-            diff_pk = p_sub - k_grid
-            mature = ((~gk_sub[:, None]) & (u_sub >= 29.0)) | (gk_sub[:, None] & (u_sub >= 31.0))
-            near_mat = ((~gk_sub[:, None]) & (u_sub == 28.0)) | (gk_sub[:, None] & (u_sub == 30.0))
-            ll_pot = np.zeros_like(k_grid)
-            ll_pot = np.where(diff_pk < -1.5, -6.5, ll_pot)
-            ll_pot = np.where(mature & (diff_pk > 1.5), -4.5 - 0.8 * np.maximum(0.0, diff_pk - 2.0), ll_pot)
-            ll_pot = np.where(near_mat & (diff_pk > 2.5), -2.0 * (diff_pk - 2.0), ll_pot)
-            ll_pot = np.where((~mature) & (diff_pk == -1.0), -1.0, ll_pot)
+        sv = np.full(n, 0.06, dtype=float)
+        for (gkf, lo, hi), sval in state["sig_v_bins"].items():
+            sv[(gk_int == gkf) & (usia >= lo) & (usia < hi)] = sval
+        sig_kv_map = state["sig_kv_liga"]
+        skv = np.array([sig_kv_map.get(int(lg), sig_kv_map[1]) for lg in liga], dtype=float)
+        sk_tot = np.sqrt(sv**2 + skv**2)
 
-            ll_v = np.zeros((m, K), dtype=float)
-            ll_k = np.zeros((m, K), dtype=float)
-            ll_g = np.zeros((m, K), dtype=float)
+        sig_j_arr = np.array([FIFA_SIG_JIT[c] for c in classes], dtype=float)
+        sig_j_row = (probs * sig_j_arr[None, :]).sum(axis=1)[:, None]
+        ll_sk = _boxcar_gauss_ll(active[:, None], k_grid, sig_j_row, rep, na_gk_skill)
 
-            for gkf, v_st, g_st in [(False, models["v_out"], models["g_out"]), (True, models["v_gk"], models["g_gk"])]:
-                age_mat = 31.0 if gkf else 29.0
-                loc_v = np.where(has_v[idx] & (gk_sub == gkf))[0]
-                if len(loc_v) > 0:
-                    gidx = idx[loc_v]
-                    kf = k_grid[loc_v].reshape(-1)
-                    ur = np.repeat(usia[gidx], K)
-                    pmr = np.repeat(pm_mat[loc_v], K, axis=0)
-                    pbr = np.repeat(pot[gidx], K)
-                    obsr = np.repeat(log_v[gidx], K)
-                    sigr = np.where(
-                        gkf,
-                        np.where(ur >= 32.0, 0.17, 0.068),
-                        np.where(ur >= 33.0, 0.16, np.where(ur >= 29.0, 0.036, 0.050)),
+        ll_g = np.zeros((n, K), dtype=float)
+        if has_g.any():
+            mg_idx = np.where(has_g)[0]
+            gp = _predict_fwd_g(
+                state["g_all"],
+                k_grid[mg_idx].ravel(),
+                np.repeat(usia[mg_idx], K),
+                np.repeat(probs[mg_idx], K, axis=0),
+                np.repeat(liga[mg_idx], K),
+                np.repeat(rep[mg_idx], K),
+            ).reshape(len(mg_idx), K)
+            ll_g[mg_idx] = _student_t_ll(log_g[mg_idx, None] - gp, state["sig_g"], df_t=5.0)
+
+        use_v = has_v
+        use_k = (~has_v) & has_k
+        out_v_idx = np.where(use_v & (~gk_bool))[0]
+        gk_v_idx = np.where(use_v & gk_bool)[0]
+        out_k_idx = np.where(use_k & (~gk_bool))[0]
+        gk_k_idx = np.where(use_k & gk_bool)[0]
+
+        p_m1 = np.where(usia == 25.0, 0.28, np.where(usia >= 28.0, 0.12, 0.04))
+        p_p1 = np.where(usia >= 28.0, 0.12, 0.04)
+        p_0 = np.maximum(1.0 - p_m1 - p_p1, 0.30)
+
+        gap_tab = state["gap_tab"]
+        st_v_out = state["v_out"]
+        st_v_gk = state["v_gk"]
+        st_kv = state["kv"]
+        st_g = state["g_all"]
+
+        ll_joint = np.full((n, K, 3, 3), -1e9, dtype=float)
+        ll_sk_gap_j = np.full((n, K, 3, 3), -1e9, dtype=float)
+        ll_v_only_j = np.full((n, K, 3, 3), -1e9, dtype=float)
+
+        for idu, du in enumerate(du_vals):
+            lp_du = np.log(p_m1 if du == -1 else (p_p1 if du == 1 else p_0))
+            u_cand = np.clip(usia + du, 16.0, 40.0)
+            u_idx = np.clip(np.round(u_cand).astype(int) - 16, 0, 24)
+            for idp, dp in enumerate(dp_vals):
+                p_cand = pot + dp
+                g_grid = np.round(p_cand[:, None] - k_grid).astype(int)
+                g_clip = np.clip(g_grid, 0, 27)
+                ll_gap = np.where(g_grid >= 0, gap_tab[gk_int[:, None], u_idx[:, None], g_clip], -25.0)
+                ll_mon = np.zeros((n, K), dtype=float)
+                ll_v_only = np.zeros((n, K), dtype=float)
+
+                if len(out_v_idx) > 0:
+                    vp = _predict_fwd_v(
+                        st_v_out,
+                        k_grid[out_v_idx].ravel(),
+                        np.repeat(p_cand[out_v_idx], K),
+                        np.repeat(u_cand[out_v_idx], K),
+                        np.repeat(probs[out_v_idx], K, axis=0),
+                    ).reshape(len(out_v_idx), K)
+                    lv_now = _student_t_ll(log_v[out_v_idx, None] - vp, sv[out_v_idx, None], df_t=df_t)
+                    ll_mon[out_v_idx] = lv_now
+                    ll_v_only[out_v_idx] = lv_now
+                if len(gk_v_idx) > 0:
+                    vp = _predict_gk_delta(
+                        st_v_out,
+                        st_v_gk,
+                        k_grid[gk_v_idx].ravel(),
+                        np.repeat(p_cand[gk_v_idx], K),
+                        np.repeat(u_cand[gk_v_idx], K),
+                    ).reshape(len(gk_v_idx), K)
+                    lv_now = _student_t_ll(log_v[gk_v_idx, None] - vp, sv[gk_v_idx, None], df_t=df_t)
+                    ll_mon[gk_v_idx] = lv_now
+                    ll_v_only[gk_v_idx] = lv_now
+                if len(out_k_idx) > 0:
+                    kf = k_grid[out_k_idx].ravel()
+                    pf = np.repeat(p_cand[out_k_idx], K)
+                    uf = np.repeat(u_cand[out_k_idx], K)
+                    pmf = np.repeat(probs[out_k_idx], K, axis=0)
+                    vp = _predict_fwd_v(st_v_out, kf, pf, uf, pmf)
+                    kvp = _predict_kv(
+                        st_kv, kf, pf, uf, pmf,
+                        np.repeat(liga[out_k_idx], K),
+                        np.repeat(rep[out_k_idx], K),
+                        np.repeat(log_g[out_k_idx], K),
+                        np.repeat(has_g[out_k_idx], K),
+                        np.zeros(len(kf), dtype=bool),
+                        np.repeat(extra_kv[out_k_idx], K, axis=0),
+                        st_g,
                     )
-                    mat_r = ur >= age_mat
-                    lls, wts = [], []
-                    for dp in (-1.0, 0.0, 1.0):
-                        pr = pbr + dp
-                        pred = _predict_fwd_v(v_st, kf, np.maximum(kf, pr), ur, pmr)
-                        lls.append(_student_t_ll(obsr - pred, sigr, df_t=4.5))
-                        wts.append(np.where(mat_r | (pr >= kf - 0.5), 1.0, 0.05))
-                    wts_arr = np.stack(wts, axis=0)
-                    wts_arr /= wts_arr.sum(axis=0, keepdims=True)
-                    ll_v[loc_v] = logsumexp(np.stack(lls, axis=0) + np.log(wts_arr), axis=0).reshape(len(loc_v), K)
+                    ll_mon[out_k_idx] = _student_t_ll(
+                        log_k[out_k_idx, None] - (vp + kvp).reshape(len(out_k_idx), K),
+                        sk_tot[out_k_idx, None],
+                        df_t=df_t,
+                    )
+                if len(gk_k_idx) > 0:
+                    kf = k_grid[gk_k_idx].ravel()
+                    pf = np.repeat(p_cand[gk_k_idx], K)
+                    uf = np.repeat(u_cand[gk_k_idx], K)
+                    pmf = np.repeat(probs[gk_k_idx], K, axis=0)
+                    vp = _predict_gk_delta(st_v_out, st_v_gk, kf, pf, uf)
+                    kvp = _predict_kv(
+                        st_kv, kf, pf, uf, pmf,
+                        np.repeat(liga[gk_k_idx], K),
+                        np.repeat(rep[gk_k_idx], K),
+                        np.repeat(log_g[gk_k_idx], K),
+                        np.repeat(has_g[gk_k_idx], K),
+                        np.ones(len(kf), dtype=bool),
+                        np.repeat(extra_kv[gk_k_idx], K, axis=0),
+                        st_g,
+                    )
+                    ll_mon[gk_k_idx] = _student_t_ll(
+                        log_k[gk_k_idx, None] - (vp + kvp).reshape(len(gk_k_idx), K),
+                        sk_tot[gk_k_idx, None],
+                        df_t=df_t,
+                    )
 
-                loc_k = np.where(has_k[idx] & (gk_sub == gkf))[0]
-                if len(loc_k) > 0:
-                    gidx = idx[loc_k]
-                    kf = k_grid[loc_k].reshape(-1)
-                    ur = np.repeat(usia[gidx], K)
-                    pmr = np.repeat(pm_mat[loc_k], K, axis=0)
-                    lgr = np.repeat(liga[gidx], K)
-                    rpr = np.repeat(rep[gidx], K)
-                    lgg = np.repeat(log_g[gidx], K)
-                    hgg = np.repeat(has_g[gidx], K)
-                    gkr = np.full_like(kf, gkf, dtype=bool)
-                    pbr = np.repeat(pot[gidx], K)
-                    obsr = np.repeat(log_k[gidx], K)
-                    sigr = np.where(gkf, 0.18, np.where(lgr >= 4, 0.08, np.where(lgr >= 2, 0.125, 0.16)))
-                    kv_off = _predict_kv(models["kv"], kf, np.maximum(kf, pbr), ur, pmr, lgr, rpr, lgg, hgg, gkr)
-                    mat_r = ur >= age_mat
-                    lls, wts = [], []
-                    for dp in (-1.0, 0.0, 1.0):
-                        pr = pbr + dp
-                        pred = _predict_fwd_v(v_st, kf, np.maximum(kf, pr), ur, pmr) + kv_off
-                        lls.append(_student_t_ll(obsr - pred, sigr, df_t=4.5))
-                        wts.append(np.where(mat_r | (pr >= kf - 0.5), 1.0, 0.05))
-                    wts_arr = np.stack(wts, axis=0)
-                    wts_arr /= wts_arr.sum(axis=0, keepdims=True)
-                    ll_k[loc_k] = logsumexp(np.stack(lls, axis=0) + np.log(wts_arr), axis=0).reshape(len(loc_k), K)
+                prior_d = dp_lp[idp] + lp_du[:, None]
+                ll_joint[:, :, idp, idu] = ll_sk + ll_g + ll_gap + ll_mon + prior_d
+                ll_sk_gap_j[:, :, idp, idu] = ll_sk + ll_gap + prior_d
+                ll_v_only_j[:, :, idp, idu] = 0.25 * ll_sk + ll_gap + ll_v_only + prior_d
 
-                loc_g = np.where(has_g[idx] & (gk_sub == gkf))[0]
-                if len(loc_g) > 0:
-                    gidx = idx[loc_g]
-                    kf = k_grid[loc_g].reshape(-1)
-                    ur = np.repeat(usia[gidx], K)
-                    pmr = np.repeat(pm_mat[loc_g], K, axis=0)
-                    lgr = np.repeat(liga[gidx], K)
-                    rpr = np.repeat(rep[gidx], K)
-                    obsr = np.repeat(log_g[gidx], K)
-                    pred = _predict_fwd_g(g_st, kf, ur, pmr, lgr, rpr)
-                    ll_g[loc_g] = _student_t_ll(obsr - pred, 0.50, df_t=4.5).reshape(len(loc_g), K)
+        z_all = logsumexp(ll_joint.reshape(n, -1), axis=1, keepdims=True)
+        post_all = np.exp(ll_joint.reshape(n, K, 3, 3) - z_all[:, None, None])
+        post_k = post_all.sum(axis=(2, 3))
+        post_dp = post_all.sum(axis=(1, 3))
+        post_du = post_all.sum(axis=(1, 2))
 
-            ll_k_eff = np.where(has_v[idx][:, None], 0.15 * ll_k, ll_k)
-            return k_grid, ll_sk, ll_pot, ll_v, ll_k_eff, ll_g
+        mu = (post_k * k_grid).sum(axis=1)
+        sd = np.sqrt(np.maximum(0.0, (post_k * (k_grid - mu[:, None]) ** 2).sum(axis=1)))
+        p_max = post_k.max(axis=1)
+        dp_mu = (post_dp * np.array(dp_vals, dtype=float)[None, :]).sum(axis=1)
+        du_mu = (post_du * np.array(du_vals, dtype=float)[None, :]).sum(axis=1)
+        dp_pmax = post_dp.max(axis=1)
+        du_pmax = post_du.max(axis=1)
 
-        def summarize(kg: np.ndarray, lp: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-            lp_n = lp - logsumexp(lp, axis=1, keepdims=True)
-            p = np.exp(lp_n)
-            mu_ = np.sum(p * kg, axis=1)
-            sd_ = np.sqrt(np.maximum(0.0, np.sum(p * (kg - mu_[:, None]) ** 2, axis=1)))
-            km_ = kg[np.arange(len(kg)), np.argmax(p, axis=1)]
-            pm_ = np.max(p, axis=1)
-            return mu_, sd_, km_, pm_
+        ll_k = logsumexp(ll_joint.reshape(n, K, -1), axis=2)
+        ll_sk_gap = logsumexp(ll_sk_gap_j.reshape(n, K, -1), axis=2)
+        ll_v_only_m = logsumexp(ll_v_only_j.reshape(n, K, -1), axis=2)
+        p_sk_pot = np.exp(ll_sk_gap - logsumexp(ll_sk_gap, axis=1, keepdims=True))
+        p_v_only = np.exp(ll_v_only_m - logsumexp(ll_v_only_m, axis=1, keepdims=True))
+        p_soft = np.exp(0.5 * ll_k - logsumexp(0.5 * ll_k, axis=1, keepdims=True))
+        mu_sk_pot = (p_sk_pot * k_grid).sum(axis=1)
+        mu_v_only = (p_v_only * k_grid).sum(axis=1)
+        mu_no_snap = (p_soft * k_grid).sum(axis=1)
+        mu_k_only = np.where(use_k, mu, mu_sk_pot)
 
-        out = {
-            k: np.zeros(n, dtype=float)
-            for k in ("mu", "sd", "k_map", "p_max", "mu_sk_pot", "mu_v_only", "mu_k_only", "mu_no_snap")
-        }
+        fb = np.argmax(ll_joint.reshape(n, -1), axis=1)
+        k_idx_best = fb // 9
+        k_map = k_grid[np.arange(n), k_idx_best]
+        rem = fb % 9
+        p_map = pot + np.array(dp_vals, dtype=float)[rem // 3]
+        u_map = np.clip(usia + np.array(du_vals, dtype=float)[rem % 3], 16.0, 40.0)
+        row_ar = np.arange(n)
+        p_up = np.where(k_idx_best + 1 < K, post_k[row_ar, np.minimum(k_idx_best + 1, K - 1)], 0.0)
+        p_dn = np.where(k_idx_best - 1 >= 0, post_k[row_ar, np.maximum(k_idx_best - 1, 0)], 0.0)
+        skew = p_up - p_dn
+
         pos_post = pos_mat.copy()
+        if do_unk:
+            unk_idx = np.where(~known)[0]
+            if len(unk_idx) > 0:
+                n_u = len(unk_idx)
+                P_out = len(out_pos_idxs)
+                ll_kp = np.full((n_u, P_out, K), -1e9, dtype=float)
+                ll_kp_sk = np.full((n_u, P_out, K), -1e9, dtype=float)
+                ll_kp_v = np.full((n_u, P_out, K), -1e9, dtype=float)
+                gk_zero_u = np.zeros(n_u, dtype=int)
+                for ii, ci in enumerate(out_pos_idxs):
+                    prior_c = np.log(np.maximum(probs[unk_idx, ci], 1e-9))[:, None]
+                    ll_sc = _boxcar_gauss_ll(
+                        smat[unk_idx, ci][:, None],
+                        k_grid[unk_idx],
+                        np.full((n_u, 1), FIFA_SIG_JIT[classes[ci]], dtype=float),
+                        rep[unk_idx],
+                        na_gk_skill[unk_idx],
+                    )
+                    pm_c = np.zeros((n_u, C), dtype=float)
+                    pm_c[:, ci] = 1.0
+                    ll_c_j = np.full((n_u, K, 3, 3), -1e9, dtype=float)
+                    ll_c_sk = np.full((n_u, K, 3, 3), -1e9, dtype=float)
+                    ll_c_v = np.full((n_u, K, 3, 3), -1e9, dtype=float)
+                    uv = has_v[unk_idx]
+                    uk = (~uv) & has_k[unk_idx]
+                    sub_v = np.where(uv)[0]
+                    sub_k = np.where(uk)[0]
+                    for idu, du in enumerate(du_vals):
+                        lp_du_u = np.log(p_m1[unk_idx] if du == -1 else (p_p1[unk_idx] if du == 1 else p_0[unk_idx]))
+                        uc = np.clip(usia[unk_idx] + du, 16.0, 40.0)
+                        ui = np.clip(np.round(uc).astype(int) - 16, 0, 24)
+                        for idp, dp in enumerate(dp_vals):
+                            pc = pot[unk_idx] + dp
+                            gg = np.round(pc[:, None] - k_grid[unk_idx]).astype(int)
+                            llg_u = np.where(gg >= 0, gap_tab[gk_zero_u[:, None], ui[:, None], np.clip(gg, 0, 27)], -25.0)
+                            llm_u = np.zeros((n_u, K), dtype=float)
+                            llv_u = np.zeros((n_u, K), dtype=float)
+                            if len(sub_v) > 0:
+                                vp = _predict_fwd_v(
+                                    st_v_out,
+                                    k_grid[unk_idx[sub_v]].ravel(),
+                                    np.repeat(pc[sub_v], K),
+                                    np.repeat(uc[sub_v], K),
+                                    np.repeat(pm_c[sub_v], K, axis=0),
+                                ).reshape(len(sub_v), K)
+                                lv_now = _student_t_ll(log_v[unk_idx[sub_v], None] - vp, sv[unk_idx[sub_v], None], df_t=df_t)
+                                llm_u[sub_v] = lv_now
+                                llv_u[sub_v] = lv_now
+                            if len(sub_k) > 0:
+                                kf = k_grid[unk_idx[sub_k]].ravel()
+                                pf = np.repeat(pc[sub_k], K)
+                                uf = np.repeat(uc[sub_k], K)
+                                pmf = np.repeat(pm_c[sub_k], K, axis=0)
+                                vp = _predict_fwd_v(st_v_out, kf, pf, uf, pmf)
+                                kvp = _predict_kv(
+                                    st_kv, kf, pf, uf, pmf,
+                                    np.repeat(liga[unk_idx[sub_k]], K),
+                                    np.repeat(rep[unk_idx[sub_k]], K),
+                                    np.repeat(log_g[unk_idx[sub_k]], K),
+                                    np.repeat(has_g[unk_idx[sub_k]], K),
+                                    np.zeros(len(kf), dtype=bool),
+                                    np.repeat(extra_kv[unk_idx[sub_k]], K, axis=0),
+                                    st_g,
+                                )
+                                llm_u[sub_k] = _student_t_ll(
+                                    log_k[unk_idx[sub_k], None] - (vp + kvp).reshape(len(sub_k), K),
+                                    sk_tot[unk_idx[sub_k], None],
+                                    df_t=df_t,
+                                )
+                            pd_u = prior_c + dp_lp[idp] + lp_du_u[:, None]
+                            ll_c_j[:, :, idp, idu] = ll_sc + ll_g[unk_idx] + llg_u + llm_u + pd_u
+                            ll_c_sk[:, :, idp, idu] = ll_sc + llg_u + pd_u
+                            ll_c_v[:, :, idp, idu] = 0.25 * ll_sc + llg_u + llv_u + pd_u
+                    ll_kp[:, ii, :] = logsumexp(ll_c_j.reshape(n_u, K, -1), axis=2)
+                    ll_kp_sk[:, ii, :] = logsumexp(ll_c_sk.reshape(n_u, K, -1), axis=2)
+                    ll_kp_v[:, ii, :] = logsumexp(ll_c_v.reshape(n_u, K, -1), axis=2)
 
-        k_idx = np.where(known)[0]
-        if len(k_idx) > 0:
-            kg, lsk, lpot, lv, lk, lg = score_candidates(k_idx, active[k_idx], pos_mat[k_idx])
-            lp = lsk + lpot + lv + lk + 0.35 * lg
-            out["mu"][k_idx], out["sd"][k_idx], out["k_map"][k_idx], out["p_max"][k_idx] = summarize(kg, lp)
-            out["mu_sk_pot"][k_idx], *_ = summarize(kg, lsk + lpot)
-            out["mu_v_only"][k_idx], *_ = summarize(kg, 0.25 * lsk + lpot + lv)
-            out["mu_k_only"][k_idx], *_ = summarize(kg, lsk + lpot + lk + 0.35 * lg)
-            out["mu_no_snap"][k_idx], *_ = summarize(kg, 0.5 * lp)
+                ll_k_unk = logsumexp(ll_kp, axis=1)
+                post_u = np.exp(ll_k_unk - logsumexp(ll_k_unk, axis=1, keepdims=True))
+                mu[unk_idx] = (post_u * k_grid[unk_idx]).sum(axis=1)
+                sd[unk_idx] = np.sqrt(np.maximum(0.0, (post_u * (k_grid[unk_idx] - mu[unk_idx, None]) ** 2).sum(axis=1)))
+                p_max[unk_idx] = post_u.max(axis=1)
+                kb_u = np.argmax(post_u, axis=1)
+                k_map[unk_idx] = k_grid[unk_idx, kb_u]
+                u_ar = np.arange(n_u)
+                skew[unk_idx] = (
+                    np.where(kb_u + 1 < K, post_u[u_ar, np.minimum(kb_u + 1, K - 1)], 0.0)
+                    - np.where(kb_u - 1 >= 0, post_u[u_ar, np.maximum(kb_u - 1, 0)], 0.0)
+                )
+                ll_sk_u = logsumexp(ll_kp_sk, axis=1)
+                ll_v_u = logsumexp(ll_kp_v, axis=1)
+                mu_sk_pot[unk_idx] = (np.exp(ll_sk_u - logsumexp(ll_sk_u, axis=1, keepdims=True)) * k_grid[unk_idx]).sum(axis=1)
+                mu_v_only[unk_idx] = (np.exp(ll_v_u - logsumexp(ll_v_u, axis=1, keepdims=True)) * k_grid[unk_idx]).sum(axis=1)
+                mu_no_snap[unk_idx] = (np.exp(0.5 * ll_k_unk - logsumexp(0.5 * ll_k_unk, axis=1, keepdims=True)) * k_grid[unk_idx]).sum(axis=1)
+                mu_k_only[unk_idx] = np.where(use_k[unk_idx], mu[unk_idx], mu_sk_pot[unk_idx])
 
-        m_idx = np.where(~known)[0]
-        if len(m_idx) > 0:
-            m = len(m_idx)
-            P_out = len(out_pos_idxs)
-            all_kg = np.zeros((m, P_out, K), dtype=float)
-            all_lp = np.full((m, P_out, K), -1e9, dtype=float)
-            all_lsk = np.full((m, P_out, K), -1e9, dtype=float)
-            all_lv = np.full((m, P_out, K), -1e9, dtype=float)
-            all_lk = np.full((m, P_out, K), -1e9, dtype=float)
-            for pi, ci in enumerate(out_pos_idxs):
-                pm_one = np.zeros((m, C), dtype=float)
-                pm_one[:, ci] = 1.0
-                s_p = smat[m_idx, ci]
-                kg, lsk, lpot, lv, lk, lg = score_candidates(m_idx, s_p, pm_one)
-                prior_p = np.log(np.clip(probs[m_idx, ci], 1e-6, 1.0))[:, None]
-                all_kg[:, pi, :] = kg
-                all_lp[:, pi, :] = prior_p + lsk + lpot + lv + lk + 0.35 * lg
-                all_lsk[:, pi, :] = prior_p + lsk + lpot
-                all_lv[:, pi, :] = prior_p + 0.25 * lsk + lpot + lv
-                all_lk[:, pi, :] = prior_p + lsk + lpot + lk + 0.35 * lg
-            flat_kg = all_kg.reshape(m, -1)
-            flat_lp = all_lp.reshape(m, -1)
-            out["mu"][m_idx], out["sd"][m_idx], _, out["p_max"][m_idx] = summarize(flat_kg, flat_lp)
-            out["k_map"][m_idx] = np.round(out["mu"][m_idx])
-            out["mu_sk_pot"][m_idx], *_ = summarize(flat_kg, all_lsk.reshape(m, -1))
-            out["mu_v_only"][m_idx], *_ = summarize(flat_kg, all_lv.reshape(m, -1))
-            out["mu_k_only"][m_idx], *_ = summarize(flat_kg, all_lk.reshape(m, -1))
-            out["mu_no_snap"][m_idx], *_ = summarize(flat_kg, 0.5 * flat_lp)
-            jp = np.exp(flat_lp - logsumexp(flat_lp, axis=1, keepdims=True)).reshape(m, P_out, K)
-            p_marg = jp.sum(axis=2)
-            pos_post[m_idx] = 0.0
-            for pi, ci in enumerate(out_pos_idxs):
-                pos_post[m_idx, ci] = p_marg[:, pi]
+                ll_p_unk = logsumexp(ll_kp, axis=2)
+                post_p = np.exp(ll_p_unk - logsumexp(ll_p_unk, axis=1, keepdims=True))
+                pos_post[unk_idx] = 0.0
+                for ii, ci in enumerate(out_pos_idxs):
+                    pos_post[unk_idx, ci] = post_p[:, ii]
 
-        out["pos_post"] = pos_post
-        return out
+        return {
+            "mu": mu,
+            "sd": sd,
+            "k_map": k_map,
+            "p_max": p_max,
+            "p_map": p_map,
+            "u_map": u_map,
+            "dp_mu": dp_mu,
+            "du_mu": du_mu,
+            "dp_pmax": dp_pmax,
+            "du_pmax": du_pmax,
+            "skew": skew,
+            "mu_sk_pot": mu_sk_pot,
+            "mu_v_only": mu_v_only,
+            "mu_k_only": mu_k_only,
+            "mu_no_snap": mu_no_snap,
+            "pos_post": pos_post,
+        }
 
     def _build_feature_frame(self, raw_df: pd.DataFrame, *, fitting: bool) -> pd.DataFrame:
         if not self.add_engineered_features:
@@ -789,7 +1119,7 @@ class RegressionPreprocessor:
             for col, w in weights.items():
                 if pname == "Kiper" and col == "kiper_menendang":
                     # Denoising kiper_menendang memakai kekuatan_tembakan (~0.75 * kiper_menendang).
-                    s += 0.025 * d["kiper_menendang"].to_numpy(dtype=float) + 0.03333 * d["kekuatan_tembakan"].to_numpy(dtype=float)
+                    s += 0.025 * d["kiper_menendang"].to_numpy(dtype=float) + (0.025 / 0.75) * d["kekuatan_tembakan"].to_numpy(dtype=float)
                 else:
                     s += w * d[col].to_numpy(dtype=float)
             pos_scores[pname] = s
@@ -804,25 +1134,29 @@ class RegressionPreprocessor:
         pos_na = pos_sym.isna().astype(float).to_numpy()
         known_pos = pos_na == 0.0
 
-        sk_out = d[list(OUTFIELD_SKILL_COLS)].to_numpy(dtype=float)
-        kaki_r = (d["kaki_dominan"] == "Kanan").to_numpy(dtype=float)[:, None]
-        pos_clf_X = np.hstack([
-            d[list(ALL_SKILL_COLS) + ["tinggi_cm", "berat_kg", "usia", "gerakan_skill", "kaki_lemah"]].to_numpy(dtype=float),
-            kaki_r,
-            sk_out - sk_out.mean(axis=1, keepdims=True),
-            score_mat,
-            score_mat - fifa_max[:, None],
+        sm_rel = score_mat - fifa_max[:, None]
+        all_sk = d[list(ALL_SKILL_COLS)].to_numpy(dtype=float)
+        sk_rel = all_sk - all_sk.mean(axis=1, keepdims=True)
+        body_pos = np.column_stack([
+            d["tinggi_cm"].to_numpy(dtype=float),
+            d["berat_kg"].to_numpy(dtype=float),
+            d["kaki_lemah"].to_numpy(dtype=float),
+            d["gerakan_skill"].to_numpy(dtype=float),
+            (d["kaki_dominan"] == "Kiri").to_numpy(dtype=float),
         ])
+        if fitting:
+            self.pos_imputer_poly_ = PolynomialFeatures(degree=2, include_bias=False).fit(sm_rel[known_pos])
+        pos_clf_X = np.hstack([self.pos_imputer_poly_.transform(sm_rel), all_sk, sk_rel, body_pos])
         if fitting:
             self.pos_imputer_scaler_ = StandardScaler().fit(pos_clf_X[known_pos])
             self.pos_imputer_clf_ = LogisticRegression(
-                C=1.0, max_iter=2000, random_state=self.random_state
+                C=0.15, max_iter=600, random_state=self.random_state
             ).fit(
                 self.pos_imputer_scaler_.transform(pos_clf_X[known_pos]),
                 pos_sym.loc[known_pos].astype(str),
             )
         classes = list(self.pos_imputer_clf_.classes_)
-        probs = self.pos_imputer_clf_.predict_proba(self.pos_imputer_scaler_.transform(pos_clf_X))
+        probs_raw = self.pos_imputer_clf_.predict_proba(self.pos_imputer_scaler_.transform(pos_clf_X))
         smat_c = np.column_stack([pos_scores[c] for c in classes])
         pos_mat = np.zeros((len(d), len(classes)), dtype=float)
         active = np.zeros(len(d), dtype=float)
@@ -832,14 +1166,21 @@ class RegressionPreprocessor:
                 pos_mat[row_i, ci] = 1.0
                 active[row_i] = smat_c[row_i, ci]
             else:
-                pos_mat[row_i] = probs[row_i]
-                active[row_i] = float(np.dot(probs[row_i], smat_c[row_i]))
+                pos_mat[row_i] = probs_raw[row_i]
+                active[row_i] = float(np.dot(probs_raw[row_i], smat_c[row_i]))
+        probs_eff = np.where(known_pos[:, None], pos_mat, probs_raw)
 
         usia = d["usia"].to_numpy(dtype=float)
         pot = d["potensi"].to_numpy(dtype=float)
         rep = d["reputasi_internasional"].to_numpy(dtype=float)
         liga_round = d["level_liga"].to_numpy(dtype=float)
         u_clip = np.clip(usia, 17, 38).astype(int).reshape(-1, 1)
+        extra_kv = np.column_stack([
+            d["kaki_lemah"].to_numpy(dtype=float),
+            d["gerakan_skill"].to_numpy(dtype=float),
+            d["stamina"].to_numpy(dtype=float),
+            d["kekuatan"].to_numpy(dtype=float),
+        ])
 
         val_raw = d["nilai_pasar"].to_numpy(dtype=float)
         kl_raw = d["klausul_pelepasan"].to_numpy(dtype=float)
@@ -851,51 +1192,106 @@ class RegressionPreprocessor:
         log_k = np.where(has_k, np.log(np.clip(kl_raw, 1.0, None)), 0.0)
         log_g = np.where(has_g, np.log(np.clip(gaji_raw, 1.0, None)), 0.0)
 
-        # EM 2-pass unsupervised untuk posterior Bayes diskrit gabungan (k, posisi) tanpa target y.
+        # EM 5-pass unsupervised dengan dekonvolusi confidence-gated (pot, usia) dan IRLS tanpa target y.
         if fitting:
-            r_curr = active.copy()
-            sw_curr: np.ndarray | None = None
-            pos_bias = np.zeros(len(classes), dtype=float)
-            for it in range(2):
-                models_it = {
-                    "v_out": _fit_fwd_v_state(
-                        r_curr, pot, usia, pos_mat, log_v, known_pos & has_v & (~gk_mask),
-                        sample_weight=sw_curr, gk_mode=False, use_roh=(it >= 1),
-                    ),
-                    "v_gk": _fit_fwd_v_state(
-                        r_curr, pot, usia, pos_mat, log_v, known_pos & has_v & gk_mask,
-                        sample_weight=sw_curr, gk_mode=True, use_roh=(it >= 1),
-                    ),
-                    "kv": _fit_kv_state(
-                        r_curr, pot, usia, pos_mat, liga_round, rep, log_g, has_g, gk_mask,
-                        log_v, log_k, known_pos & has_v & has_k,
-                    ),
-                    "g_out": _fit_fwd_g_state(
-                        r_curr, usia, pos_mat, liga_round, rep, log_g, known_pos & has_g & (~gk_mask),
-                    ),
-                    "g_gk": _fit_fwd_g_state(
-                        r_curr, usia, pos_mat, liga_round, rep, log_g, known_pos & has_g & gk_mask,
-                    ),
+            r_est = active.copy()
+            p_est = pot.copy()
+            u_est = usia.copy()
+            sw_curr = np.ones(len(d), dtype=float)
+            m_out_v = known_pos & has_v & (~gk_mask)
+            m_gk_v = known_pos & has_v & gk_mask
+            m_kv = known_pos & has_v & has_k
+            m_g = known_pos & has_g
+            gk_ci = classes.index("Kiper")
+            n_passes = 5
+            conf_gate = 0.68
+            state_it: dict[str, Any] = {}
+
+            for it in range(n_passes):
+                st_v_out = _fit_fwd_v_state(
+                    r_est, p_est, u_est, pos_mat, log_v, m_out_v,
+                    sample_weight=sw_curr,
+                    use_roh=(it >= 1),
+                    delta=0.030 if it >= 2 else (0.040 if it == 1 else 0.080),
+                    n_iter=4,
+                    alpha=15.0,
+                )
+                st_v_gk = _fit_gk_delta_state(
+                    st_v_out, gk_ci, len(classes), r_est, p_est, u_est, log_v, m_gk_v,
+                    sample_weight=sw_curr,
+                    delta=0.045 if it >= 1 else 0.090,
+                    n_iter=4,
+                )
+                st_g = _fit_fwd_g_state(r_est, u_est, pos_mat, liga_round, rep, log_g, m_g)
+                st_kv = _fit_kv_state(
+                    r_est, p_est, u_est, pos_mat, liga_round, rep, log_g, has_g, gk_mask,
+                    log_v, log_k, extra_kv, st_g, m_kv, n_iter=4,
+                )
+                gap_tab = _fit_gap_prior_table(usia, pot, gk_mask, r_est)
+
+                vp_tr = np.zeros(len(d), dtype=float)
+                vp_tr[m_out_v] = _predict_fwd_v(st_v_out, r_est[m_out_v], p_est[m_out_v], u_est[m_out_v], pos_mat[m_out_v])
+                vp_tr[m_gk_v] = _predict_gk_delta(st_v_out, st_v_gk, r_est[m_gk_v], p_est[m_gk_v], u_est[m_gk_v])
+                res_v = log_v - vp_tr
+                sig_v_bins: dict[tuple[int, int, int], float] = {}
+                for lo, hi in _V11_AGE_BINS:
+                    fl = 0.026 if hi <= 26 else (0.024 if hi <= 29 else 0.020)
+                    sig_v_bins[(0, lo, hi)] = _robust_mad_sigma(res_v[m_out_v & (u_est >= lo) & (u_est < hi)], lo=fl)
+                    mg_b = m_gk_v & (u_est >= lo) & (u_est < hi)
+                    sig_v_bins[(1, lo, hi)] = (
+                        _robust_mad_sigma(res_v[mg_b], lo=max(fl, 0.030))
+                        if mg_b.sum() >= 15
+                        else _robust_mad_sigma(res_v[m_gk_v], lo=0.034)
+                    )
+
+                kv_pred_tr = _predict_kv(
+                    st_kv, r_est[m_kv], p_est[m_kv], u_est[m_kv], pos_mat[m_kv],
+                    liga_round[m_kv], rep[m_kv], log_g[m_kv], has_g[m_kv], gk_mask[m_kv],
+                    extra_kv[m_kv], st_g,
+                )
+                res_kv = (log_k[m_kv] - log_v[m_kv]) - kv_pred_tr
+                sig_kv_liga = {
+                    lg_v: (
+                        _robust_mad_sigma(res_kv[liga_round[m_kv] == lg_v], lo=0.04, hi=0.25)
+                        if (liga_round[m_kv] == lg_v).sum() >= 20
+                        else _robust_mad_sigma(res_kv, lo=0.04, hi=0.25)
+                    )
+                    for lg_v in (1, 2, 3, 4)
+                }
+                sig_g = float(
+                    np.clip(
+                        np.std(log_g[m_g] - _predict_fwd_g(st_g, r_est[m_g], u_est[m_g], pos_mat[m_g], liga_round[m_g], rep[m_g])),
+                        0.35,
+                        0.90,
+                    )
+                )
+                state_it = {
+                    "v_out": st_v_out,
+                    "v_gk": st_v_gk,
+                    "kv": st_kv,
+                    "g_all": st_g,
+                    "gap_tab": gap_tab,
+                    "sig_v_bins": sig_v_bins,
+                    "sig_kv_liga": sig_kv_liga,
+                    "sig_g": sig_g,
                 }
                 b_out = self._compute_joint_discrete_bayes(
-                    active, smat_c, pos_mat, probs, classes, known_pos, is_gk, na_gk_skill,
+                    active, smat_c, pos_mat, probs_eff, classes, known_pos, is_gk, na_gk_skill,
                     usia, pot, rep, liga_round, log_v, has_v, log_k, has_k, log_g, has_g,
-                    models_it, pos_bias,
+                    extra_kv, state_it, do_unk=(it == n_passes - 1),
                 )
-                if it == 0:
-                    r_curr = b_out["k_map"]
+                if it < n_passes - 1:
+                    r_est = b_out["k_map"]
+                    p_est = np.where(b_out["dp_pmax"] >= conf_gate, b_out["p_map"], pot)
+                    u_est = np.where(b_out["du_pmax"] >= conf_gate, b_out["u_map"], usia)
                     sw_curr = np.clip(b_out["p_max"] ** 2, 0.15, 1.0)
-                    for ci in range(len(classes)):
-                        mk_c = known_pos & (pos_mat[:, ci] > 0.5) & has_v
-                        if mk_c.sum() > 20:
-                            pos_bias[ci] = float(np.clip(np.mean(b_out["mu"][mk_c] - active[mk_c]), -0.15, 0.15))
                 else:
-                    self.bayes_state_ = {"models": models_it, "pos_bias": pos_bias.copy()}
+                    self.bayes_state_ = state_it
         else:
             b_out = self._compute_joint_discrete_bayes(
-                active, smat_c, pos_mat, probs, classes, known_pos, is_gk, na_gk_skill,
+                active, smat_c, pos_mat, probs_eff, classes, known_pos, is_gk, na_gk_skill,
                 usia, pot, rep, liga_round, log_v, has_v, log_k, has_k, log_g, has_g,
-                self.bayes_state_["models"], self.bayes_state_["pos_bias"],
+                extra_kv, self.bayes_state_, do_unk=True,
             )
 
         pos_post = b_out["pos_post"]
@@ -904,6 +1300,9 @@ class RegressionPreprocessor:
         b_sd = b_out["sd"]
         b_kmap = b_out["k_map"]
         b_pmax = b_out["p_max"]
+        b_skew = b_out["skew"]
+        b_dp_mu = b_out["dp_mu"]
+        b_du_mu = b_out["du_mu"]
         b_mu_sk_pot = b_out["mu_sk_pot"]
         b_mu_v = b_out["mu_v_only"]
         b_mu_k = b_out["mu_k_only"]
@@ -968,6 +1367,8 @@ class RegressionPreprocessor:
             "pos_na": pos_na,
             "has_v": has_v.astype(float),
             "has_k": has_k.astype(float),
+            "no_v_has_k": ((~has_v) & has_k).astype(float),
+            "no_v_no_k": ((~has_v) & (~has_k)).astype(float),
             "val_zero": (np.nan_to_num(val_raw, nan=-1.0) <= 0.0).astype(float),
             "gaji_zero": (~has_g).astype(float),
             "val_log": val_log,
@@ -994,7 +1395,13 @@ class RegressionPreprocessor:
             "bayes_mu": b_mu,
             "bayes_k_map": b_kmap,
             "bayes_sd": b_sd,
+            "bayes_sd2": b_sd ** 2,
             "bayes_pmax": b_pmax,
+            "bayes_skew": b_skew,
+            "bayes_dp_mu": b_dp_mu,
+            "bayes_du_mu": b_du_mu,
+            "bayes_pot_diff": b_mu - pot,
+            "bayes_over_pot": np.maximum(0.0, b_mu - (pot + 1.0)),
             "bayes_mu_sk_pot": b_mu_sk_pot,
             "bayes_mu_v": b_mu_v,
             "bayes_mu_k": b_mu_k,
